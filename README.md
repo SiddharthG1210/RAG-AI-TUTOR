@@ -4,11 +4,12 @@ An adaptive study tutor that quizzes you on your own study material.
 
 It reads the material, writes one question at a time from a single passage, and grades your typed answer against that passage, showing it to you with its page and section number. It never adds facts from outside the material. It also schedules reviews with spaced repetition (FSRS) so you revisit each passage just before you'd forget it, and it notices which ideas you keep mixing up.
 
-> **Status:** `v0.1.0`, the first working version, is out. On chapter 1 of the book, it asks one question at a time, grades your typed answer against the question's passage, and shows that passage with its page, in the browser or the terminal. Next is `v0.2.0`, "Ask the book". See [PLAN.md](PLAN.md) for the roadmap to `v1.0.0`.
+> **Status:** `v0.2.0`, "Ask the book", is out. On chapter 1 of the book, it asks one question at a time, grades your typed answer against the question's passage, and shows that passage with its page, in the browser or the terminal. After a grade you can ask the book your own question: an agent searches the book up to 3 times and answers with citations, and every quote is checked against its passage. Next is `v0.3.0`: your feedback on grades, a grading report, and multiple-choice questions. See [PLAN.md](PLAN.md) for the roadmap to `v1.0.0`.
 
 ## How it's built
 - **RAG:** PyMuPDF extracts the PDF's text, which is cut into passages. The passages are embedded locally (bge-small) and stored in SQLite, and a typed topic finds the closest ones by cosine similarity in NumPy.
-- **Agentic loop:** LangGraph runs the study session and pauses while it waits for your answer. Plain code decides every step. The LLM only writes questions and grades answers.
+- **Agentic loop:** LangGraph runs the study session and pauses while it waits for your answer. Plain code decides every step of the session. The LLM writes questions, grades answers, and answers "Ask the book" questions.
+- **Agent:** "Ask the book" is a small LangGraph agent with one tool, `search_book`. The LLM decides what to search for, code runs each search and stops it after 3, and a last call writes the answer with citations that code checks quote by quote.
 - **LLM:** Groq's free tier, through the `openai` SDK.
 - **Storage:** SQLite. **Web:** a Gradio page, hosted in a FastAPI app.
 
@@ -22,6 +23,7 @@ copy .env.example .env      # then put your free Groq API key in .env
 uv run python scripts/ingest.py --chapter 1   # load chapter 1 of the PDF in data/
 uv run uvicorn tutor.api.main:create_app --factory   # study in the browser at http://127.0.0.1:8000
 uv run python scripts/study.py                # or study in the terminal
+uv run python scripts/ask.py "How is tagging different from classification?"   # ask the book one question
 ```
 
 ## Study material
