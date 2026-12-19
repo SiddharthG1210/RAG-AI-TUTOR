@@ -24,6 +24,11 @@ Tables arrive milestone by milestone (PLAN.md › Data). This module has:
   questions failed twice, so the tutor never picks them again.
 - **asks** (M2 concept "Answers grounded in several passages"): one row per
   Ask the book question, with the answer, what it cited, and how it ended.
+- **marks** (M3 concept "Capturing your feedback"): your verdict on a grade,
+  one row per attempt. "Grade is wrong" writes it; the same-answer check
+  reads it first, so your grade wins.
+- **flags** (same concept): a question you flagged, with one of 4 reasons,
+  one row per question. A flagged question leaves the pool.
 """
 
 import json
@@ -148,6 +153,37 @@ CREATE TABLE IF NOT EXISTS asks (
     answer_prompt_version TEXT,              -- a hash of prompts/ask_answer.md; NULL with no answer
     model                 TEXT    NOT NULL,  -- e.g. 'openai/gpt-oss-20b'
     asked_at              TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS marks (
+    id           INTEGER PRIMARY KEY,
+    -- UNIQUE: one mark per attempt. Changing your mind replaces the row
+    -- (save_mark() uses an "upsert"), so the latest choice is the one kept.
+    attempt_id   INTEGER NOT NULL UNIQUE REFERENCES attempts(id),
+    -- 1 = you agree with the tutor's verdict; 0 = you don't, and your_verdict
+    -- holds yours. "Grade is wrong" writes 0; picking the tutor's own verdict
+    -- again (taking a correction back) writes 1.
+    agrees       INTEGER NOT NULL,
+    -- Your verdict: 'correct', 'partly correct' or 'incorrect'. NULL when you
+    -- agree: the tutor's verdict stands, so there's nothing of yours to store.
+    your_verdict TEXT,
+    -- 1 = the tutor asked you to agree or disagree, as part of the grading
+    -- report's fixed sample (M3 concept "Measuring the grader"); 0 = you
+    -- chose to correct this grade yourself. It's here from the start because
+    -- "CREATE TABLE IF NOT EXISTS" never adds a column to a table that exists.
+    sampled      INTEGER NOT NULL DEFAULT 0,
+    marked_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS flags (
+    id          INTEGER PRIMARY KEY,
+    -- UNIQUE: one flag per question; flagging it again replaces the reason.
+    question_id INTEGER NOT NULL UNIQUE REFERENCES questions(id),
+    -- One of tutor.feedback.FLAG_REASONS' keys: 'not_answerable', 'ambiguous',
+    -- 'incorrect' or 'messy_text'. feedback.py checks it before saving.
+    reason      TEXT    NOT NULL,
+    note        TEXT,              -- what you typed, or NULL for no note
+    flagged_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
 
@@ -478,12 +514,16 @@ def get_question(conn: sqlite3.Connection, question_id: int) -> sqlite3.Row:
 
 
 def next_unused_question(conn: sqlite3.Connection, passage_id: int) -> sqlite3.Row | None:
-    """Return the passage's oldest question that hasn't been asked yet, or None if there's none.
+    """Return the passage's oldest question that hasn't been asked or flagged, or None.
 
     The study loop's ``get_question`` step calls this on every turn, once
     the passage is picked. ``None`` isn't an error: an empty pool is the
     normal signal to write questions (PLAN.md › Decisions › Reviews), the
     same way ``find_attempt()`` gives ``None`` for "no earlier answer".
+
+    A flagged question (M3 concept "Capturing your feedback") is left out
+    even if ``used`` were ever reset, so it's never asked again (M3's "Done
+    when": a flagged question is never asked again).
 
     Args:
         conn: An open connection.
@@ -496,9 +536,12 @@ def next_unused_question(conn: sqlite3.Connection, passage_id: int) -> sqlite3.R
         is used, or it has none yet.
     """
     # Lowest id first: the order the questions were written in. LIMIT 1
-    # keeps only that one.
+    # keeps only that one. "NOT EXISTS (subquery)" drops a question that has
+    # a row in flags, the same way next_new_passage() drops skipped passages.
     return conn.execute(
-        "SELECT * FROM questions WHERE passage_id = ? AND used = 0 ORDER BY id LIMIT 1",
+        "SELECT * FROM questions WHERE passage_id = ? AND used = 0 "
+        "AND NOT EXISTS (SELECT 1 FROM flags WHERE flags.question_id = questions.id) "
+        "ORDER BY id LIMIT 1",
         (passage_id,),
     ).fetchone()
 
@@ -698,3 +741,148 @@ def save_ask(
             ),
         )
     return cursor.lastrowid
+
+
+def get_attempt(conn: sqlite3.Connection, attempt_id: int) -> sqlite3.Row:
+    """Return one graded answer by its id.
+
+    ``tutor.feedback`` reads it to compare your grade with the tutor's
+    before saving a mark.
+
+    Args:
+        conn: An open connection.
+        attempt_id: The attempt's id, e.g. ``GradedAnswer.attempt_id``.
+
+    Returns:
+        The attempt's row, with the columns of the attempts table.
+
+    Raises:
+        ValueError: If no attempt has that id.
+    """
+    row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    # fetchone() gives None when no row matched.
+    if row is None:
+        raise ValueError(f"No attempt has the id {attempt_id}.")
+    return row
+
+
+def save_mark(conn: sqlite3.Connection, attempt_id: int, your_verdict: str | None) -> None:
+    """Save your verdict on one attempt's grade, replacing any mark it already has.
+
+    M3 concept "Capturing your feedback". ``tutor.feedback.correct_grade()``
+    decides what to pass: your verdict when it differs from the tutor's, or
+    ``None`` when you agree with the tutor after all.
+
+    Args:
+        conn: An open connection.
+        attempt_id: The attempt whose grade you're marking.
+        your_verdict: Your verdict ("correct", "partly correct" or
+            "incorrect"), or ``None`` to agree with the tutor's.
+
+    Raises:
+        sqlite3.IntegrityError: If no attempt has that id (the foreign key).
+    """
+    # An "upsert": INSERT a new row, but if one already exists for this
+    # attempt_id (the UNIQUE column), "ON CONFLICT ... DO UPDATE" changes
+    # that row instead of failing. "excluded" is SQLite's name for the row
+    # that was about to be inserted. sampled is left alone, so a grade from
+    # the fixed sample (M3 concept "Measuring the grader") stays sampled
+    # when you change your mind about it.
+    with conn:
+        conn.execute(
+            "INSERT INTO marks (attempt_id, agrees, your_verdict) VALUES (?, ?, ?) "
+            "ON CONFLICT (attempt_id) DO UPDATE SET agrees = excluded.agrees, "
+            "your_verdict = excluded.your_verdict, marked_at = CURRENT_TIMESTAMP",
+            # int(True) is 1: you agree exactly when there's no verdict of yours.
+            (attempt_id, int(your_verdict is None), your_verdict),
+        )
+
+
+def find_marked_attempt(
+    conn: sqlite3.Connection, question_id: int, tidied_answer: str
+) -> sqlite3.Row | None:
+    """Find an earlier attempt with exactly this answer to this question that you gave your grade.
+
+    The first half of the same-answer check (PLAN.md › Same answer, same
+    grade: "your corrected grade wins"). Unlike ``find_attempt()``, the
+    prompt version, the model and its settings aren't part of the match,
+    and neither is ``supported``: your grade is a judgement about the
+    answer, not about the grader, so it outlives a change to the grader and
+    stands even where the tutor's quotes failed. The answers are still
+    compared character by character, after tidying.
+
+    Args:
+        conn: An open connection.
+        question_id: The question being answered.
+        tidied_answer: The answer, tidied by ``tidy_answer()``.
+
+    Returns:
+        The attempt's row plus ``your_verdict`` from its mark, for the most
+        recently marked match; ``None`` if there is none.
+    """
+    # The JOIN keeps only attempts that have a mark. "your_verdict IS NOT
+    # NULL" keeps only marks that disagree (an agreeing mark adds nothing:
+    # the tutor's grade stands, and find_attempt() finds it). Newest mark
+    # first; the attempt's id breaks a tie within the same second.
+    return conn.execute(
+        "SELECT attempts.*, marks.your_verdict FROM attempts "
+        "JOIN marks ON marks.attempt_id = attempts.id "
+        "WHERE attempts.question_id = ? AND attempts.tidied_answer = ? "
+        "AND marks.your_verdict IS NOT NULL "
+        "ORDER BY marks.marked_at DESC, attempts.id DESC LIMIT 1",
+        (question_id, tidied_answer),
+    ).fetchone()
+
+
+def get_mark(conn: sqlite3.Connection, attempt_id: int) -> sqlite3.Row | None:
+    """Return the mark on one attempt, or None if it has none.
+
+    Args:
+        conn: An open connection.
+        attempt_id: The attempt.
+
+    Returns:
+        The mark's row (``agrees``, ``your_verdict``, ``sampled`` …), or
+        ``None``: an attempt with no mark is the normal case.
+    """
+    return conn.execute("SELECT * FROM marks WHERE attempt_id = ?", (attempt_id,)).fetchone()
+
+
+def save_flag(conn: sqlite3.Connection, question_id: int, reason: str, note: str | None) -> None:
+    """Flag a question, replacing any flag it already has.
+
+    M3 concept "Capturing your feedback". ``tutor.feedback.flag_question()``
+    checks the reason first. From now on ``next_unused_question()`` leaves
+    the question out of the pool.
+
+    Args:
+        conn: An open connection.
+        question_id: The question you flagged.
+        reason: One of ``tutor.feedback.FLAG_REASONS``' keys.
+        note: What you typed, or ``None``.
+
+    Raises:
+        sqlite3.IntegrityError: If no question has that id (the foreign key).
+    """
+    # The same upsert as save_mark(), keyed on the UNIQUE question_id.
+    with conn:
+        conn.execute(
+            "INSERT INTO flags (question_id, reason, note) VALUES (?, ?, ?) "
+            "ON CONFLICT (question_id) DO UPDATE SET reason = excluded.reason, "
+            "note = excluded.note, flagged_at = CURRENT_TIMESTAMP",
+            (question_id, reason, note),
+        )
+
+
+def get_flag(conn: sqlite3.Connection, question_id: int) -> sqlite3.Row | None:
+    """Return the flag on one question, or None if it has none.
+
+    Args:
+        conn: An open connection.
+        question_id: The question.
+
+    Returns:
+        The flag's row (``reason``, ``note`` …), or ``None``: an unflagged
+        question is the normal case.
+    """
+    return conn.execute("SELECT * FROM flags WHERE question_id = ?", (question_id,)).fetchone()

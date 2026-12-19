@@ -12,10 +12,14 @@ The chain:
        │    against the passage that question came from
        │ 1. tidy the answer: lowercase, extra spaces removed
     tidied answer
-       │ 2. the same-answer check: is there an earlier supported attempt with
-       │    this question, this tidied answer, this prompt version and this
-       │    model and settings? If so, hand back its grade and stop here,
-       │    with no LLM call.
+       │ 2a. your grade first (M3 concept "Capturing your feedback"): did you
+       │     give your own grade to an earlier attempt with this question and
+       │     this tidied answer? If so, hand back that attempt with your
+       │     grade and stop here, with no LLM call.
+       │ 2b. the same-answer check: is there an earlier supported attempt with
+       │     this question, this tidied answer, this prompt version and this
+       │     model and settings? If so, hand back its grade and stop here,
+       │     with no LLM call.
     no earlier attempt
        │ 3. build the messages: the grader prompt + the passage, the
        │    question, its key points and your answer
@@ -29,7 +33,10 @@ The chain:
     "I couldn't find support for this grade")
 
 An attempt whose quotes failed is saved, so failures can be counted, but
-step 2 never reuses it: sending the same answer again grades it afresh.
+step 2b never reuses it: sending the same answer again grades it afresh.
+Step 2a does, once you've given it your grade: your grade doesn't depend on
+the tutor's quotes (PLAN.md › Same answer, same grade: your corrected grade
+wins).
 """
 
 import json
@@ -40,7 +47,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from tutor.config import get_settings
-from tutor.db import find_attempt, get_passage, save_attempt
+from tutor.db import find_attempt, find_marked_attempt, get_passage, save_attempt
 from tutor.llm import complete_structured, load_prompt
 from tutor.quotes import quote_in_passage
 
@@ -49,6 +56,13 @@ GRADER_REASONING = "medium"
 toward the free-tier limits (8,000 tokens a minute is the tightest). Grading
 is a judgement, so it gets more thinking than question writing ("low");
 ``scripts/regrade.py`` prints the tokens each grade costs."""
+
+
+Verdict = Literal["correct", "partly correct", "incorrect"]
+"""The three verdicts, as a type. ``Literal`` lists the exact strings allowed.
+``Grade`` uses it, so Groq's strict mode lets the LLM write only one of
+them, and ``tutor.feedback`` reads the same list (``typing.get_args``) for
+the grade picker, so the two can never disagree."""
 
 
 class Grade(BaseModel):
@@ -81,9 +95,7 @@ class Grade(BaseModel):
     )
     # Literal makes the schema an "enum": Groq's strict mode lets the LLM write
     # only one of these three exact strings, and Pydantic checks it again.
-    verdict: Literal["correct", "partly correct", "incorrect"] = Field(
-        description="decided last, from the fields above"
-    )
+    verdict: Verdict = Field(description="decided last, from the fields above")
 
 
 @dataclass(frozen=True)
@@ -100,12 +112,36 @@ class GradedAnswer:
             tutor shows "I couldn't find support for this grade" instead.
         reused: True if the same-answer check found an earlier attempt, so
             no LLM call was made.
+        your_verdict: Your own verdict on this attempt (M3 concept
+            "Capturing your feedback"), or ``None`` when the tutor's stands.
+            Set when a repeated answer finds the grade you gave it before,
+            and by the study loop's ``save_feedback`` step when you click
+            "Grade is wrong". It has a default, so code written before M3
+            still builds a ``GradedAnswer`` without it.
     """
 
     attempt_id: int
     grade: Grade
     supported: bool
     reused: bool
+    your_verdict: str | None = None
+
+    @property
+    def final_verdict(self) -> str | None:
+        """The verdict that counts: yours if you gave one, else the tutor's if it's supported.
+
+        ``@property`` lets it be read like a field (``result.final_verdict``)
+        while being worked out from the others each time. M4's scheduling
+        will read this, so it always uses your final grade.
+
+        Returns:
+            "correct", "partly correct" or "incorrect"; ``None`` when the
+            tutor's grade wasn't supported and you haven't given yours, so
+            there's no grade at all.
+        """
+        if self.your_verdict is not None:
+            return self.your_verdict
+        return self.grade.verdict if self.supported else None
 
 
 def tidy_answer(answer: str) -> str:
@@ -158,8 +194,25 @@ def grade_answer(
     if not tidied:
         raise ValueError("The answer is empty: there's nothing to grade.")
 
-    # 2. The same-answer check. Its key includes the prompt's version and the
-    #    model with its settings, so the prompt is loaded first.
+    # 2a. Your grade first. An earlier attempt with exactly this answer that
+    #     you gave your own grade wins over everything below, whatever prompt
+    #     or model graded it, and even if its quotes failed (find_marked_attempt()
+    #     explains why). The tutor's Grade comes back too, so the screen can
+    #     show what the tutor said next to your grade.
+    marked = find_marked_attempt(conn, question["id"], tidied)
+    if marked is not None:
+        grade = Grade.model_validate_json(marked["grade_details"])
+        return GradedAnswer(
+            marked["id"],
+            grade,
+            # SQLite stores 1 or 0; bool() turns it back into True or False.
+            supported=bool(marked["supported"]),
+            reused=True,
+            your_verdict=marked["your_verdict"],
+        )
+
+    # 2b. The same-answer check. Its key includes the prompt's version and the
+    #     model with its settings, so the prompt is loaded first.
     prompt = load_prompt("grader")
     model = get_settings().grader_model
     settings = f"reasoning_effort={GRADER_REASONING}"

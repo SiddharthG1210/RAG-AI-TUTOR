@@ -16,6 +16,10 @@ from tutor.ask import BookAnswer, Citation
 from tutor.db import (
     connect,
     find_attempt,
+    find_marked_attempt,
+    get_attempt,
+    get_flag,
+    get_mark,
     get_question,
     list_passages,
     list_questions,
@@ -28,6 +32,8 @@ from tutor.db import (
     save_ask,
     save_attempt,
     save_chapter,
+    save_flag,
+    save_mark,
     save_questions,
     save_skip,
     skipped_passage_ids,
@@ -372,3 +378,86 @@ def test_save_ask_with_no_answer_call_leaves_the_answer_empty() -> None:
 
     row = conn.execute("SELECT answer, answer_prompt_version FROM asks").fetchone()
     assert tuple(row) == (None, None)
+
+
+# --- marks and flags (M3 concept "Capturing your feedback") ----------------------------
+
+
+def an_attempt(conn: sqlite3.Connection, version: str = "v1", supported: bool = True) -> int:
+    """Save one question and one attempt at it ("much easier", graded correct).
+
+    Args:
+        conn: An empty in-memory database.
+        version: The grader prompt's version saved with the attempt.
+        supported: Whether the attempt's quotes checked out.
+
+    Returns:
+        The attempt's id.
+    """
+    question_id = a_question_id(conn)
+    return save_attempt(
+        conn, question_id, None, "x", "much easier", GRADE, supported, version, "m", "s"
+    )
+
+
+def test_an_attempt_is_read_back_by_its_id_and_a_missing_one_fails_loudly() -> None:
+    """get_attempt() gives the row; an id that matches nothing raises."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn)
+    assert get_attempt(conn, attempt_id)["verdict"] == "correct"
+    with pytest.raises(ValueError, match="No attempt"):
+        get_attempt(conn, attempt_id + 1)
+
+
+def test_a_second_mark_replaces_the_first_and_keeps_sampled() -> None:
+    """One mark per attempt: changing your mind updates the row; sampled isn't touched."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn)
+    save_mark(conn, attempt_id, "incorrect")
+    # As if the grading report's sample had picked this grade (M3 "Measuring the grader").
+    conn.execute("UPDATE marks SET sampled = 1")
+
+    save_mark(conn, attempt_id, None)
+
+    assert conn.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 1
+    mark = get_mark(conn, attempt_id)
+    assert (mark["agrees"], mark["your_verdict"], mark["sampled"]) == (1, None, 1)
+
+
+def test_your_grade_is_found_whatever_the_prompt_version_or_support() -> None:
+    """A disagreeing mark is found on question + tidied answer alone, even on an unsupported one."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn, version="old-version", supported=False)
+    question_id = get_attempt(conn, attempt_id)["question_id"]
+    save_mark(conn, attempt_id, "partly correct")
+
+    row = find_marked_attempt(conn, question_id, "much easier")
+
+    assert (row["id"], row["your_verdict"]) == (attempt_id, "partly correct")
+    # Still compared character by character: another answer isn't found.
+    assert find_marked_attempt(conn, question_id, "much harder") is None
+
+
+def test_an_agreeing_mark_is_not_your_grade() -> None:
+    """Agreeing leaves the tutor's grade standing, so the marked lookup finds nothing."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn)
+    question_id = get_attempt(conn, attempt_id)["question_id"]
+    save_mark(conn, attempt_id, None)
+    assert find_marked_attempt(conn, question_id, "much easier") is None
+
+
+def test_a_flagged_question_leaves_the_pool_and_a_second_flag_replaces_the_first() -> None:
+    """Flagged → next_unused_question() skips it; flagging again replaces the reason."""
+    conn = connect(":memory:")
+    question_id = a_question_id(conn)
+    passage_id = get_question(conn, question_id)["passage_id"]
+    assert next_unused_question(conn, passage_id)["id"] == question_id
+
+    save_flag(conn, question_id, "ambiguous", None)
+    save_flag(conn, question_id, "incorrect", "the passage says the opposite")
+
+    assert next_unused_question(conn, passage_id) is None
+    assert conn.execute("SELECT COUNT(*) FROM flags").fetchone()[0] == 1
+    flag = get_flag(conn, question_id)
+    assert (flag["reason"], flag["note"]) == ("incorrect", "the passage says the opposite")

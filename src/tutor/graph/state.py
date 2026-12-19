@@ -10,9 +10,13 @@ existing key is replaced. Each key here is written by exactly one node, so no
 node can overwrite another's work by accident. Two keys have two writers, but
 never in the same turn: ``topic`` (you at the start, then ``wait_for_next``
 after each turn) and ``shown`` (``show`` after a grade, or ``not_covered``
-when no passage was found). ``book_answer`` has two writers in a row on
-purpose: ``ask_book`` fills it, and ``wait_for_next`` clears it after
-handing it out.
+when no passage was found). ``book_answer`` and ``feedback`` have two
+writers in a row on purpose: ``ask_book`` fills ``book_answer`` and
+``wait_for_next`` clears it after handing it out; ``wait_for_next`` fills
+``feedback`` and ``save_feedback`` clears it once saved. ``save_feedback``
+also rewrites ``result`` and ``shown`` after ``grade`` and ``show`` wrote
+them, so both always carry your final grade (M3 concept "Capturing your
+feedback").
 
 The state keeps ids, not database rows. From the M1 concept "Pausing for your
 answer", LangGraph saves the state whenever the graph pauses, and its saver
@@ -54,7 +58,8 @@ class State(TypedDict):
     write_tries: int
     # Your answer, as typed (ask → grade).
     answer: str
-    # What grade_answer() handed back (grade → show).
+    # What grade_answer() handed back (grade → show). save_feedback replaces
+    # it with a copy carrying your verdict, so it always holds the final grade.
     result: GradedAnswer
     # What the page (or the terminal) shows at the end of a turn: the grade and
     # the passage, or a message instead (show or not_covered → wait_for_next,
@@ -80,6 +85,12 @@ class State(TypedDict):
     # with the next pause). wait_for_next clears it once it's been shown, so
     # it never appears under the next turn.
     book_answer: dict | None
+    # Your feedback on the turn, typed at the pause after it, or None
+    # (wait_for_next → its routing function, save_feedback, which clears it).
+    # M3 concept "Capturing your feedback". One of:
+    #   {"grade": "partly correct"}                        "Grade is wrong"
+    #   {"flag": {"reason": "ambiguous", "note": "…"}}     "Flag"
+    feedback: dict | None
 
 
 @dataclass(frozen=True)

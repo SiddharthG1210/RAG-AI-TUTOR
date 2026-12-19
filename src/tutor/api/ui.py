@@ -10,7 +10,7 @@ the server and puts the returned values on the page. Only what a function
 
 Every click takes the same path:
 
-    click → a handler: on_study(), on_submit(), on_ask() or on_stop()
+    click → a handler: on_study(), on_submit(), on_ask(), on_feedback() or on_stop()
           → start_session() or resume_session() (session.py) → the pause note
           → screen_after() → a Screen: the whole page as plain values
           → render() (inside build_page) → the boxes' new values
@@ -29,6 +29,13 @@ After a turn, the "Ask the book" box (M2 concept "Answers grounded in several
 passages") sends your question to the paused session. The study loop runs
 Ask the book's agent and pauses again in the same place, so the grade and
 the passage stay on screen, with the cited answer under them.
+
+Under the grade, a "Your feedback" section (M3 concept "Capturing your
+feedback") offers "Grade is wrong" with a grade picker (or "Give your grade"
+when the tutor's grade wasn't supported) and "Flag" with the 4 reasons and
+an optional note. Each sends its reply to the paused session the same way:
+the study loop saves it and pauses again in the same place, and the grade
+box then shows your grade and the flag.
 """
 
 from dataclasses import dataclass
@@ -38,6 +45,7 @@ import gradio as gr
 from langgraph.graph.state import CompiledStateGraph
 
 from tutor.api.session import SessionLost, resume_session, start_session
+from tutor.feedback import FLAG_REASONS
 from tutor.llm import FreeLimitReached
 
 CREDIT = (
@@ -85,6 +93,11 @@ class Screen:
             also shows the Ask the book box.
         book_answer: Markdown for the last Ask the book question: the cited
             answer, or the message shown instead. ``None`` hides it.
+        grade_choices: The verdicts the grade picker offers, or ``None`` to
+            hide the feedback section (no grade on this turn). A tuple, not
+            a list, so the frozen Screen stays a fixed value.
+        grade_label: The grade picker's title: "Grade is wrong? Your
+            grade" after a grade, "Give your grade" when it wasn't supported.
     """
 
     session_id: str | None
@@ -97,6 +110,8 @@ class Screen:
     passage: str | None = None
     choosing: bool = True
     book_answer: str | None = None
+    grade_choices: tuple[str, ...] | None = None
+    grade_label: str = ""
 
 
 def result_markdown(shown: dict) -> str:
@@ -108,13 +123,16 @@ def result_markdown(shown: dict) -> str:
 
     Returns:
         For a grade: the verdict in bold (with "reused" when the same answer
-        was graded before), then each non-empty list as bullets: Missing,
-        Wrong, Extras and Based on (the grade's quotes). Otherwise the message.
+        was graded before), your grade and the flag if there are any, then
+        each non-empty list as bullets: Missing, Wrong, Extras and Based on
+        (the grade's quotes). Otherwise the message, plus your grade and the
+        flag after "I couldn't find support for this grade".
     """
     if shown["kind"] != "graded":
-        return shown["message"]
+        # not_covered has no feedback keys; no_support has them.
+        return "\n".join([shown["message"], *feedback_lines(shown)])
     reused = " (reused: you gave this answer before)" if shown["reused"] else ""
-    lines = [f"**Verdict: {shown['verdict']}**{reused}"]
+    lines = [f"**Verdict: {shown['verdict']}**{reused}", *feedback_lines(shown)]
     # Each list shows only when it has something in it. In Markdown, a line
     # starting with "- " is a bullet.
     for label, key in (
@@ -127,6 +145,29 @@ def result_markdown(shown: dict) -> str:
             lines.append(f"\n{label}:")
             lines.extend(f"- {item}" for item in shown[key])
     return "\n".join(lines)
+
+
+def feedback_lines(shown: dict) -> list[str]:
+    """Write your grade and the question's flag as Markdown lines (M3: your feedback).
+
+    Args:
+        shown: What the ``show`` or ``save_feedback`` node packed. A
+            ``not_covered`` one has no feedback keys, so ``.get()`` reads them.
+
+    Returns:
+        Up to two lines, each starting with a blank line so Markdown keeps
+        them as separate paragraphs; none when there's no feedback.
+    """
+    lines = []
+    if shown.get("your_verdict"):
+        lines.append(
+            f"\n**Your grade: {shown['your_verdict']}** (it counts instead of the tutor's)"
+        )
+    if shown.get("flag"):
+        flag = shown["flag"]
+        note = f": {flag['note']}" if flag["note"] else ""
+        lines.append(f"\n*Flagged: {flag['reason']}{note}. It won't be asked again.*")
+    return lines
 
 
 def book_answer_markdown(book_answer: dict) -> str:
@@ -178,6 +219,8 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
     shown = note["shown"]
     passage = shown.get("passage")
     book_answer = note.get("book_answer")
+    # Feedback only after a grade: not_covered has no attempt or question.
+    has_grade = shown["kind"] in ("graded", "no_support")
     return Screen(
         session_id,
         question=question or None,
@@ -188,6 +231,12 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         else "",
         passage=passage["text"] if passage else None,
         book_answer=book_answer_markdown(book_answer) if book_answer else None,
+        grade_choices=tuple(shown["grade_choices"]) if has_grade else None,
+        grade_label=(
+            "Grade is wrong? Your grade" if shown["kind"] == "graded" else "Give your grade"
+        )
+        if has_grade
+        else "",
     )
 
 
@@ -287,6 +336,40 @@ def on_ask(
     return screen_after(session_id, note, question, answer)
 
 
+def on_feedback(
+    graph: CompiledStateGraph,
+    db_path: Path,
+    session_id: str,
+    question: str,
+    answer: str,
+    feedback: dict,
+) -> Screen:
+    """Save my grade / Flag: send your feedback to the paused session, and show what was saved.
+
+    Args:
+        graph: The compiled study graph.
+        db_path: The tutor's database file.
+        session_id: The tab's session, paused at the "next" pause after a grade.
+        question: The study question on screen, kept above its grade.
+        answer: Your answer to it, kept under the question.
+        feedback: ``{"grade": "partly correct"}`` or ``{"flag": {"reason":
+            "ambiguous", "note": ...}}``.
+
+    Returns:
+        The same turn's screen, with your grade or the flag in the grade box.
+        The start screen with a message if the session was lost.
+    """
+    try:
+        # The reply wait_for_next expects, with the feedback's key added. The
+        # topic is ignored on this path, as for Ask.
+        note = resume_session(
+            graph, db_path, session_id, {"stop": False, "topic": None, **feedback}
+        )
+    except SessionLost:
+        return Screen(None, status=SESSION_LOST)
+    return screen_after(session_id, note, question, answer)
+
+
 def on_stop(graph: CompiledStateGraph, db_path: Path, session_id: str) -> Screen:
     """Stop: end the session, and go back to the start screen.
 
@@ -345,6 +428,22 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             passage_box = gr.Textbox(label="The passage", lines=10, interactive=False)
             gr.Markdown(CREDIT)
 
+        # Your feedback (M3): your grade, and a flag with its reason and note.
+        # A gr.Accordion is a section that opens and closes on a click; it
+        # starts closed, so it stays out of the way until you need it. A
+        # gr.Radio is a list of round buttons, one choice at a time. Its
+        # choices can be (label, value) pairs: you see the label, and the
+        # handler receives the value (here the flag reason's saved id).
+        with gr.Accordion("Your feedback", open=False, visible=False) as feedback_area:
+            grade_radio = gr.Radio(label="Grade is wrong? Your grade", choices=[])
+            grade_button = gr.Button("Save my grade")
+            flag_radio = gr.Radio(
+                label="Flag this question",
+                choices=[(label, reason) for reason, label in FLAG_REASONS.items()],
+            )
+            flag_note = gr.Textbox(label="Note (optional)")
+            flag_button = gr.Button("Flag")
+
         # Ask the book: the answer to your last question, and the box to ask
         # one. Shown only during a session, at the pause after a turn.
         book_answer_text = gr.Markdown(visible=False)
@@ -376,6 +475,10 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             result_text,
             passage_area,
             passage_box,
+            feedback_area,
+            grade_radio,
+            flag_radio,
+            flag_note,
             book_answer_text,
             ask_area,
             book_question_box,
@@ -408,6 +511,18 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 ),
                 passage_area: gr.update(visible=screen.passage is not None),
                 passage_box: gr.update(value=screen.passage or "", label=screen.passage_label),
+                feedback_area: gr.update(
+                    visible=screen.grade_choices is not None and screen.choosing
+                ),
+                # value=None clears the last pick, so a saved choice isn't
+                # sent again by accident.
+                grade_radio: gr.update(
+                    choices=list(screen.grade_choices or ()),
+                    value=None,
+                    label=screen.grade_label,
+                ),
+                flag_radio: gr.update(value=None),
+                flag_note: "",
                 book_answer_text: gr.update(
                     value=screen.book_answer or "", visible=screen.book_answer is not None
                 ),
@@ -472,6 +587,25 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 on_ask(graph, db_path, session_id, question, answer, book_question.strip())
             )
 
+        def save_grade(session_id: str, question: str, answer: str, grade: str | None) -> dict:
+            """Save my grade: refuse when no grade is picked, else save it."""
+            if grade is None:
+                gr.Warning("Pick your grade first.")
+                return {grade_radio: gr.update()}
+            return render(
+                on_feedback(graph, db_path, session_id, question, answer, {"grade": grade})
+            )
+
+        def flag(
+            session_id: str, question: str, answer: str, reason: str | None, note: str
+        ) -> dict:
+            """Flag: refuse when no reason is picked, else save the flag."""
+            if reason is None:
+                gr.Warning("Pick a reason for the flag first.")
+                return {flag_radio: gr.update()}
+            feedback = {"flag": {"reason": reason, "note": note}}
+            return render(on_feedback(graph, db_path, session_id, question, answer, feedback))
+
         def stop(session_id: str) -> dict:
             """Stop: end the session."""
             return render(on_stop(graph, db_path, session_id))
@@ -489,6 +623,16 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         submit_button.click(lock_submit, outputs=[answer_box, submit_button], queue=False).then(
             submit_answer,
             inputs=[session_state, question_text, answer_box],
+            outputs=everything,
+        )
+        grade_button.click(
+            save_grade,
+            inputs=[session_state, question_text, answer_box, grade_radio],
+            outputs=everything,
+        )
+        flag_button.click(
+            flag,
+            inputs=[session_state, question_text, answer_box, flag_radio, flag_note],
             outputs=everything,
         )
         # The same two steps for Ask: grey it out at once, then ask the book.

@@ -13,12 +13,15 @@ shows it, reads what you type, and resumes the graph with it:
     pause "answer": it prints the question and reads your answer
     pause "next":   it prints what the turn shows (the grade and the passage,
                     or a message), then reads the next topic, Enter for
-                    "You choose", "? your question" to ask the book, or s
-                    to stop
+                    "You choose", "? your question" to ask the book, w for
+                    "Grade is wrong", f to flag the question, or s to stop
 
 A question for the book (M2 concept "Answers grounded in several passages")
 runs Ask the book's agent, then the same pause comes round again with the
-cited answer printed, so you can ask another or move on.
+cited answer printed, so you can ask another or move on. Your grade (w) and
+a flag (f) work the same way (M3 concept "Capturing your feedback"): the
+loop saves them, and the same pause comes round again with a line saying
+what was saved.
 
 The browser page (``src/tutor/api/``) is the other caller: it hands out and
 reads the same notes, one click at a time.
@@ -44,6 +47,7 @@ from pathlib import Path
 from langgraph.types import Command
 
 from tutor.db import connect
+from tutor.feedback import FLAG_REASONS
 from tutor.graph.build import build_graph
 from tutor.graph.state import Context
 from tutor.llm import FreeLimitReached
@@ -102,6 +106,9 @@ def print_shown(shown: dict) -> None:
             f"Verdict: {shown['verdict']}"
             + ("  (reused: you gave this answer before)" if shown["reused"] else "")
         )
+    # Your own grade and a flag (M3); not_covered has neither key.
+    print_feedback(shown)
+    if shown["kind"] == "graded":
         # Each list prints only when it has something in it.
         for label, key in (
             ("Missing", "missing"),
@@ -118,6 +125,39 @@ def print_shown(shown: dict) -> None:
         passage = shown["passage"]
         print(f"\nThe passage: {passage['section']}, page {passage['pages']}\n")
         print(passage["text"])
+
+
+def print_feedback(shown: dict) -> None:
+    """Print your grade and the question's flag, if there are any (M3: your feedback).
+
+    Args:
+        shown: ``note["shown"]``; a ``not_covered`` one has no feedback keys,
+            so ``.get()`` reads them.
+    """
+    if shown.get("your_verdict"):
+        print(f"Your grade: {shown['your_verdict']} (it counts instead of the tutor's)")
+    if shown.get("flag"):
+        flag = shown["flag"]
+        print(f"Flagged: {flag['reason']}" + (f" ({flag['note']})" if flag["note"] else ""))
+
+
+def pick_one(options: list[str], prompt: str) -> int:
+    """Print numbered options and read a number, asking again until it's one of them.
+
+    Args:
+        options: What to choose from, e.g. ``["correct", "incorrect"]``.
+        prompt: The line to ask with, e.g. "Your grade".
+
+    Returns:
+        The index of the chosen option in ``options`` (0 for the first).
+    """
+    for number, option in enumerate(options, start=1):
+        print(f"  {number}. {option}")
+    line = input(f"{prompt} (1–{len(options)}): ").strip()
+    # str.isdigit() is True only for a line of digits, so int() can't fail.
+    while not (line.isdigit() and 1 <= int(line) <= len(options)):
+        line = input(f"Please type a number from 1 to {len(options)}: ").strip()
+    return int(line) - 1
 
 
 def print_book_answer(book_answer: dict) -> None:
@@ -138,20 +178,41 @@ def print_book_answer(book_answer: dict) -> None:
         print(f'  - {citation["section"]}, page {citation["pages"]}: "{citation["quote"]}"')
 
 
-def read_next() -> dict:
-    """At pause 2, read the next topic, "You choose" (Enter), a book question (?), or stop (s).
+def read_next(shown: dict) -> dict:
+    """At pause 2, read a topic, "You choose" (Enter), a book question (?), feedback, or stop.
+
+    Feedback (w for your grade, f for a flag) is offered only after a grade:
+    a topic the material doesn't cover has no attempt or question to judge.
+
+    Args:
+        shown: ``note["shown"]``; its ``grade_choices`` say which grades w offers.
 
     Returns:
         The reply ``wait_for_next`` expects: ``{"stop": ..., "topic": ...}``,
         where ``"topic"`` is ``None`` for "You choose", plus ``"ask"`` with
-        the question when the line starts with "?".
+        the question when the line starts with "?", or ``"grade"`` /
+        ``"flag"`` with your feedback.
     """
+    can_give_feedback = shown["kind"] in ("graded", "no_support")
+    # After "I couldn't find support for this grade" there's no tutor grade
+    # to call wrong, so w gives your grade instead.
+    w_label = "Grade is wrong" if shown["kind"] == "graded" else "give your grade"
+    feedback_options = f'w for "{w_label}", f to flag the question, ' if can_give_feedback else ""
     line = input(
         '\nNext: type a topic, press Enter for "You choose", "? your question" to ask the book, '
-        "or s to stop: "
+        f"{feedback_options}or s to stop: "
     ).strip()
     if line.lower() == "s":
         return {"stop": True, "topic": None}
+    if can_give_feedback and line.lower() == "w":
+        choices = shown["grade_choices"]
+        return {"stop": False, "topic": None, "grade": choices[pick_one(choices, "Your grade")]}
+    if can_give_feedback and line.lower() == "f":
+        # list(dict) gives its keys in order: the reason ids.
+        reasons = list(FLAG_REASONS)
+        reason = reasons[pick_one(list(FLAG_REASONS.values()), "Why")]
+        note = input("A note (optional, Enter to skip): ").strip()
+        return {"stop": False, "topic": None, "flag": {"reason": reason, "note": note or None}}
     # "?" first: a question for Ask the book. The rest of the line is the question.
     if line.startswith("?") and line[1:].strip():
         return {"stop": False, "topic": None, "ask": line[1:].strip()}
@@ -179,18 +240,24 @@ def run_session(conn: sqlite3.Connection, topic: str | None) -> None:
     # Start: the graph runs until its first pause (or its end), then returns.
     result = graph.invoke({"topic": topic}, config, context=context)
 
+    # The last reply, so that after feedback only a short line is printed.
+    reply: object = None
     while "__interrupt__" in result:
         note = result["__interrupt__"][0].value
         if note["pause"] == "answer":
             reply = read_answer(note["question"])
         else:
-            # After a question for the book, the same turn comes round again:
-            # print only the book's answer, not the grade a second time.
+            # After a question for the book or your feedback, the same turn
+            # comes round again: print only what's new, not the grade a
+            # second time.
             if note.get("book_answer"):
                 print_book_answer(note["book_answer"])
+            elif isinstance(reply, dict) and ("grade" in reply or "flag" in reply):
+                print("\nSaved.")
+                print_feedback(note["shown"])
             else:
                 print_shown(note["shown"])
-            reply = read_next()
+            reply = read_next(note["shown"])
         result = graph.invoke(Command(resume=reply), config, context=context)
 
 

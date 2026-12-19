@@ -1,7 +1,8 @@
 """The study loop's wiring: which steps exist, in what order they run, and where it forks.
 
 M1 concepts "The study loop: state, nodes, edges", "Conditional edges" and
-"Pausing for your answer".
+"Pausing for your answer"; M2 "Answers grounded in several passages"; M3
+"Capturing your feedback".
 ``StateGraph`` is LangGraph's builder. You tell it the state's shape
 (``State``) and the context's shape (``Context``), add each node under a
 name, and draw edges between the names. ``START`` and ``END`` are LangGraph's
@@ -23,6 +24,7 @@ rules: code is in charge).
 
             wait_for_next ─┬─ go on ─────────────► pick_passage (the next turn)
                            ├─ a question ────────► ask_the_book → wait_for_next (M2)
+                           ├─ feedback ──────────► save_feedback → wait_for_next (M3)
                            └─ stop ──────────────► END
 
 ``ask_question`` and ``wait_for_next`` pause the graph with ``interrupt()``. A
@@ -43,6 +45,7 @@ from tutor.graph.nodes import (
     not_covered,
     pick_passage,
     pick_question,
+    save_feedback,
     show,
     skip_passage,
     wait_for_next,
@@ -117,16 +120,16 @@ def route_after_pick_question(state: State) -> str:
 
 
 def route_after_wait_for_next(state: State) -> str:
-    """Choose what follows the pause after a turn: Ask the book, the next turn, or the end.
+    """Choose what follows the pause after a turn: Ask the book, feedback, the next turn, or END.
 
     Args:
-        state: The state just after ``wait_for_next``; reads ``stop`` and
-            ``book_question``.
+        state: The state just after ``wait_for_next``; reads ``stop``,
+            ``book_question`` and ``feedback``.
 
     Returns:
-        ``"ask_the_book"`` for a question, ``"pick_passage"`` for the next
-        turn, or ``END`` (LangGraph's name for the end, the string
-        ``"__end__"``) to stop.
+        ``"ask_the_book"`` for a question, ``"save_feedback"`` for your grade
+        or a flag, ``"pick_passage"`` for the next turn, or ``END``
+        (LangGraph's name for the end, the string ``"__end__"``) to stop.
     """
     # 1. You chose to stop (stop is True) → END.
     if state["stop"]:
@@ -135,7 +138,11 @@ def route_after_wait_for_next(state: State) -> str:
     #    the same pause comes round again.
     elif state.get("book_question"):
         choice = "ask_the_book"
-    # 3. Otherwise → the node that picks the next turn's passage.
+    # 3. You gave your grade or flagged the question → the node that saves
+    #    it; then the same pause comes round again (M3).
+    elif state.get("feedback"):
+        choice = "save_feedback"
+    # 4. Otherwise → the node that picks the next turn's passage.
     else:
         choice = "pick_passage"
     return choice
@@ -160,6 +167,7 @@ def build_graph() -> CompiledStateGraph:
     builder.add_node("skip_the_passage", skip_passage)
     builder.add_node("wait_for_next", wait_for_next)
     builder.add_node("ask_the_book", ask_book)
+    builder.add_node("save_feedback", save_feedback)
     builder.add_edge(START, "pick_passage")
     builder.add_conditional_edges("pick_passage", route_after_pick_passage)
     builder.add_conditional_edges("pick_question", route_after_pick_question)
@@ -170,5 +178,6 @@ def build_graph() -> CompiledStateGraph:
     builder.add_edge("show_results", "wait_for_next")
     builder.add_conditional_edges("wait_for_next", route_after_wait_for_next)
     builder.add_edge("ask_the_book", "wait_for_next")
+    builder.add_edge("save_feedback", "wait_for_next")
 
     return builder.compile(checkpointer=make_checkpointer())
