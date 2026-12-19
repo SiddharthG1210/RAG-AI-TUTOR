@@ -10,7 +10,9 @@ existing key is replaced. Each key here is written by exactly one node, so no
 node can overwrite another's work by accident. Two keys have two writers, but
 never in the same turn: ``topic`` (you at the start, then ``wait_for_next``
 after each turn) and ``shown`` (``show`` after a grade, or ``not_covered``
-when no passage was found).
+when no passage was found). ``book_answer`` has two writers in a row on
+purpose: ``ask_book`` fills it, and ``wait_for_next`` clears it after
+handing it out.
 
 The state keeps ids, not database rows. From the M1 concept "Pausing for your
 answer", LangGraph saves the state whenever the graph pauses, and its saver
@@ -69,6 +71,15 @@ class State(TypedDict):
     # (wait_for_next → its routing function). The same reply sets the next
     # turn's topic.
     stop: bool
+    # A question for Ask the book, typed at the pause after a turn, or None
+    # (wait_for_next → its routing function, ask_book). M2 concept "Answers
+    # grounded in several passages".
+    book_question: str | None
+    # What the screen shows for that question: the cited answer, or a message
+    # instead, as a plain dict (ask_book → wait_for_next, which hands it out
+    # with the next pause). wait_for_next clears it once it's been shown, so
+    # it never appears under the next turn.
+    book_answer: dict | None
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,6 @@
 """Tests for ``tutor.api.ui``: what each click would put on screen, checked without a browser.
 
-The handlers (``on_study``, ``on_submit``, ``on_stop``) return a ``Screen``
+The handlers (``on_study``, ``on_submit``, ``on_ask``, ``on_stop``) return a ``Screen``
 of plain values, so a test calls them like a click would and checks the
 screen. They drive a real graph over a database file in ``tmp_path``, whose
 one passage already has a question, with the grading tool swapped for a fake:
@@ -18,6 +18,8 @@ from tutor.api.ui import (
     SESSION_ENDED,
     SESSION_LOST,
     Screen,
+    book_answer_markdown,
+    on_ask,
     on_stop,
     on_study,
     on_submit,
@@ -44,6 +46,18 @@ GRADED = {
     "passage": {"section": "1.3.1.2 Classification", "pages": "10–11", "text": "It is much …"},
 }
 """A ``shown`` dict as the ``show`` node packs it."""
+
+BOOK_ANSWER = {
+    "question": "How is tagging different from classification?",
+    "kind": "answered",
+    "searches": 2,
+    "answer": "Tagging can give several labels; classification gives one.",
+    "citations": [
+        {"section": "1.3.1.3 Tagging", "pages": "12–13", "quote": "predicts every label"},
+        {"section": "1.3.1.2 Classification", "pages": "10", "quote": "picks one label"},
+    ],
+}
+"""A ``book_answer`` dict as ``shown_answer()`` packs it."""
 
 
 def make_db(tmp_path: Path) -> Path:
@@ -172,3 +186,54 @@ def test_a_lost_session_goes_back_to_the_start_with_a_message(tmp_path: Path) ->
     """A click in a tab whose session the server forgot (a restart) starts over, saying why."""
     screen = on_study(build_graph(), make_db(tmp_path), "forgotten-id", None)
     assert screen == Screen(None, status=SESSION_LOST)
+
+
+# --- Ask the book (M2) ----------------------------------------------------------------
+
+
+def test_book_answer_markdown_shows_the_answer_then_each_citation() -> None:
+    """Your question, the answer, then "From the book" with section, page and quote per citation."""
+    assert book_answer_markdown(BOOK_ANSWER) == (
+        "**You asked:** How is tagging different from classification?\n\n"
+        "Tagging can give several labels; classification gives one.\n"
+        "\nFrom the book:\n"
+        '- 1.3.1.3 Tagging, page 12–13: *"predicts every label"*\n'
+        '- 1.3.1.2 Classification, page 10: *"picks one label"*'
+    )
+
+
+@pytest.mark.parametrize("kind", ["no_support", "not_covered", "failed"])
+def test_book_answer_markdown_shows_the_message_instead_of_an_answer(kind: str) -> None:
+    """No answer to show: only your question and the message."""
+    book_answer = {"question": "pizza recipes", "kind": kind, "message": "the message"}
+    assert book_answer_markdown(book_answer) == "**You asked:** pizza recipes\n\nthe message"
+
+
+def test_screen_after_a_question_for_the_book_keeps_the_turn_and_adds_the_answer() -> None:
+    """The grade and the passage stay; the book's answer is added under them."""
+    note = {"pause": "next", "shown": GRADED, "book_answer": BOOK_ANSWER}
+    screen = screen_after("s1", note, "Why?", "my answer")
+    assert screen.result == result_markdown(GRADED)
+    assert screen.passage == "It is much …"
+    assert screen.book_answer == book_answer_markdown(BOOK_ANSWER)
+    assert screen.choosing is True
+
+
+@pytest.mark.usefixtures("fake_grading")
+def test_ask_resumes_the_session_and_shows_the_books_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """You choose → Submit → Ask: the same turn's screen, with the book's answer added."""
+    monkeypatch.setattr(nodes, "build_agent_graph", lambda: None)
+    monkeypatch.setattr(nodes, "ask_the_book", lambda graph, context, question: {})
+    monkeypatch.setattr(nodes, "shown_answer", lambda conn, final: BOOK_ANSWER)
+    graph, path = build_graph(), make_db(tmp_path)
+    asking = on_study(graph, path, None, None)
+    graded = on_submit(graph, path, asking.session_id, "Why?", "it is easier")
+
+    answered = on_ask(graph, path, graded.session_id, "Why?", "it is easier", "What is tagging?")
+
+    assert answered.session_id == graded.session_id
+    assert answered.question == "Why?"
+    assert answered.result == graded.result
+    assert answered.book_answer == book_answer_markdown(BOOK_ANSWER)

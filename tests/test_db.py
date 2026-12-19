@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tutor.ask import BookAnswer, Citation
 from tutor.db import (
     connect,
     find_attempt,
@@ -24,6 +25,7 @@ from tutor.db import (
     next_new_passage,
     next_unused_question,
     passages_asked_in_session,
+    save_ask,
     save_attempt,
     save_chapter,
     save_questions,
@@ -325,3 +327,48 @@ def test_connect_needs_an_existing_folder(tmp_path: Path) -> None:
     """
     with pytest.raises(FileNotFoundError, match="doesn't exist"):
         connect(tmp_path / "missing" / "tutor.db")
+
+
+def test_save_ask_keeps_the_answer_as_json_and_the_ids_as_a_list() -> None:
+    """An answered question: the whole BookAnswer and the shown ids come back as saved."""
+    conn = connect(":memory:")
+    answer = BookAnswer(citations=[Citation(passage_id=22, quote="every label")], answer="Tags.")
+
+    ask_id = save_ask(
+        conn,
+        session_id="s1",
+        question="What is tagging?",
+        outcome="answered",
+        answer=answer,
+        shown_ids=[22, 21],
+        searches=1,
+        search_prompt_version="aaa",
+        answer_prompt_version="bbb",
+        model="m",
+    )
+
+    row = conn.execute("SELECT * FROM asks WHERE id = ?", (ask_id,)).fetchone()
+    assert BookAnswer.model_validate_json(row["answer"]) == answer
+    assert json.loads(row["shown_ids"]) == [22, 21]
+    assert (row["outcome"], row["searches"], row["answer_prompt_version"]) == ("answered", 1, "bbb")
+
+
+def test_save_ask_with_no_answer_call_leaves_the_answer_empty() -> None:
+    """Nothing found: no answer call ran, so the answer and its prompt version are NULL."""
+    conn = connect(":memory:")
+
+    save_ask(
+        conn,
+        session_id="s1",
+        question="pizza recipes",
+        outcome="not_covered",
+        answer=None,
+        shown_ids=[],
+        searches=2,
+        search_prompt_version="aaa",
+        answer_prompt_version=None,
+        model="m",
+    )
+
+    row = conn.execute("SELECT answer, answer_prompt_version FROM asks").fetchone()
+    assert tuple(row) == (None, None)

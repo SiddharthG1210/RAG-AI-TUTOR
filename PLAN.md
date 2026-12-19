@@ -108,8 +108,9 @@ This file is the complete build plan, from setup (M0) to the shareable v1 (M7): 
   - During the pause after a grade, you can type a question about the material.
   - An agent answers it. The LLM gets your question and one tool, `search_book(query)`, and decides what to search for, at most 3 times. Code runs each search (the same search as a typed topic) and hands back the passages with their ids.
   - A passage goes to the LLM only once per question, because every call resends the whole chat. A later search leaves out the passages already handed back and brings the next closest instead. If it finds only those, it says there's nothing new, which isn't the same as finding nothing.
-  - Code decides after every step, in two forks: after the LLM's reply (an order → run the search; text → finish), and after each search (fewer than 3 → ask the LLM again; the third → finish, without asking the LLM again). Groq can't send tools and structured output in one request, so the cited answer is written by a last call with no tools. A question costs at most 4 LLM calls: up to 3 that can order a search, and the one that writes the answer.
-  - The answer must cite the passages it used, each with a quote, and code checks every quote. A failed quote shows "I couldn't find support for this answer". If no search finds anything close enough, it says "the material doesn't cover this".
+  - Code decides after every step, in two forks: after the LLM's reply (an order → run the search; text → write the answer), and after each search (fewer than 3 → ask the LLM again; the third → write the answer, without asking the LLM for another move). Groq can't send tools and structured output in one request, so the cited answer is written by a last call with no tools. A question costs at most 4 LLM calls: up to 3 that can order a search, and the one that writes the answer.
+  - The last call gets a fresh chat: the answer rules (`prompts/ask_answer.md`), your question, and every passage the searches handed out, each with its id. The LLM's plain-text reply from the loop is never shown: it only signals "I've searched enough", and it has no citations to check.
+  - The answer must cite the passages it used, each with a quote, and code checks every citation: the passage must be one the searches handed out, and the quote must be in it. A failed citation, or none at all, shows "I couldn't find support for this answer". If no search finds anything close enough, it says "the material doesn't cover this", with no answer call.
   - Then the loop pauses again, so you can ask another question or press Next or Stop.
 
 ## Design rules
@@ -272,7 +273,7 @@ The steps inside each diagram are lettered.
 | Milestone | Tables |
 |---|---|
 | M1 | **topics:** number, title, level, page (both the PDF's page and the number printed on it, since the front matter makes them differ: printed page 10 is the PDF's page 50). **passages:** topic, text, page range (start and end, as PDF and printed pages), order. **embeddings:** passage, model, vector. **questions:** passage, text, key points, quote, prompt version, used or unused. **attempts:** question, session, your answer, tidied answer, verdict (correct, partly correct or incorrect), grade details (the whole Grade as JSON), whether its quotes checked out, prompt version, model and settings. **llm_calls:** model, tokens, time. **skipped_passages:** passage, reason, when |
-| M2 | **asks:** session, your question, the answer, the cited passages with their quotes, number of searches, prompt version. Optional: **passages_fts**, an FTS5 keyword index of the passages |
+| M2 | **asks:** session, your question, how it ended (answered, no support, not covered), the answer with its cited passages and quotes, the passages shown, number of searches, both prompt versions (searching and answering), model. Optional: **passages_fts**, an FTS5 keyword index of the passages |
 | M3 | **marks:** attempt, agree or disagree, your grade, sampled or not. **flags:** question, reason, note. **questions** gains: type (typed/MC), options, correct option |
 | M4 | **cards:** passage, FSRS card (JSON), due date. **review_log:** passage, rating, date, attempt |
 | M5 | **mistakes:** attempt, mistake type, wrong statement, mixed-up topic. **patterns:** topic pair (or topic plus mistake type), active or resolved |
@@ -294,7 +295,7 @@ pyproject.toml, uv.lock, .python-version, .env.example, .gitignore
 .github/workflows/ci.yml      ruff + pytest on every pull request
 docs/project-map.json         the content of the Study Tutor Map (see CLAUDE.md › Project map)
 Dockerfile                    (M7)
-prompts/           question_writer.md, grader.md (M1) · ask_book.md (M2) · mc_writer.md (M3)
+prompts/           question_writer.md, grader.md (M1) · ask_book.md, ask_answer.md (M2) · mc_writer.md (M3)
 src/tutor/
   config.py, db.py, llm.py (tool calls added in M2)
   ingest/          pdf.py, chunk.py (M1) · markdown.py (only if the source switches)
@@ -303,7 +304,7 @@ src/tutor/
   scheduling.py (M4) · mistakes.py, patterns.py (M5)
   graph/           state.py, nodes.py, build.py (M1; grows each milestone) · agent.py (M2)
   api/             main.py, session.py, ui.py (M1) · progress page (M6) · demo.py (M7)
-scripts/           ingest.py, check_retrieval.py, check_questions.py, regrade.py, study.py (M1)
+scripts/           ingest.py, check_retrieval.py, check_questions.py, regrade.py, study.py (M1) · ask.py, check_ask.py (M2)
 tests/             one test file per core function
 data/              (ignored by git) the PDF, tutor.db, checkpoints.db, the downloaded embedding model
 scratch/           (ignored by git) first_loop.py, the rough first version (M1 concept 0)

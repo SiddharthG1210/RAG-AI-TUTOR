@@ -10,7 +10,7 @@ the server and puts the returned values on the page. Only what a function
 
 Every click takes the same path:
 
-    click → a handler: on_study(), on_submit() or on_stop()
+    click → a handler: on_study(), on_submit(), on_ask() or on_stop()
           → start_session() or resume_session() (session.py) → the pause note
           → screen_after() → a Screen: the whole page as plain values
           → render() (inside build_page) → the boxes' new values
@@ -22,7 +22,13 @@ knows the boxes.
 
 Submit is greyed out from the moment you click it until the grade is shown
 (PLAN.md › Same answer, same grade): a second click while the first answer is
-being graded would otherwise reach the LLM twice.
+being graded would otherwise reach the LLM twice. Ask is greyed out the same
+way while the book is searched.
+
+After a turn, the "Ask the book" box (M2 concept "Answers grounded in several
+passages") sends your question to the paused session. The study loop runs
+Ask the book's agent and pauses again in the same place, so the grade and
+the passage stay on screen, with the cited answer under them.
 """
 
 from dataclasses import dataclass
@@ -75,7 +81,10 @@ class Screen:
             Classification, page 23–24".
         passage: The passage's text, or ``None`` to hide it and the credit.
         choosing: True to show the topic box and the Study this topic / You
-            choose buttons (plus Stop, during a session).
+            choose buttons (plus Stop, during a session). During a session it
+            also shows the Ask the book box.
+        book_answer: Markdown for the last Ask the book question: the cited
+            answer, or the message shown instead. ``None`` hides it.
     """
 
     session_id: str | None
@@ -87,6 +96,7 @@ class Screen:
     passage_label: str = ""
     passage: str | None = None
     choosing: bool = True
+    book_answer: str | None = None
 
 
 def result_markdown(shown: dict) -> str:
@@ -119,6 +129,31 @@ def result_markdown(shown: dict) -> str:
     return "\n".join(lines)
 
 
+def book_answer_markdown(book_answer: dict) -> str:
+    """Write an Ask the book answer as Markdown, with its citations, or the message instead.
+
+    Args:
+        book_answer: What the study loop's ``ask_book`` node packed (see
+            ``shown_answer()`` in ``tutor/graph/agent.py``), from the "next"
+            pause's note.
+
+    Returns:
+        Your question in bold, then the answer and a "From the book" list:
+        each cited section and page, with its quote. Or the message, when
+        there's no answer to show.
+    """
+    lines = [f"**You asked:** {book_answer['question']}", ""]
+    if book_answer["kind"] != "answered":
+        lines.append(book_answer["message"])
+        return "\n".join(lines)
+    lines.append(book_answer["answer"])
+    lines.append("\nFrom the book:")
+    # In Markdown, a line starting with "- " is a bullet; *...* is italics.
+    for citation in book_answer["citations"]:
+        lines.append(f'- {citation["section"]}, page {citation["pages"]}: *"{citation["quote"]}"*')
+    return "\n".join(lines)
+
+
 def screen_after(session_id: str, note: dict, question: str = "", answer: str = "") -> Screen:
     """Turn a pause note into the screen: the question to answer, or what the turn shows.
 
@@ -137,10 +172,12 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
     if note["pause"] == "answer":
         # Pause 1: only the question and an empty, open answer box.
         return Screen(session_id, question=note["question"], answering=True, choosing=False)
-    # Pause 2: the grade (or the message), the passage if there is one, and the
-    # choice of what's next. "not_covered" has no passage.
+    # Pause 2: the grade (or the message), the passage if there is one, the
+    # last Ask the book answer if there is one, and the choice of what's next.
+    # "not_covered" has no passage.
     shown = note["shown"]
     passage = shown.get("passage")
+    book_answer = note.get("book_answer")
     return Screen(
         session_id,
         question=question or None,
@@ -150,6 +187,7 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         if passage
         else "",
         passage=passage["text"] if passage else None,
+        book_answer=book_answer_markdown(book_answer) if book_answer else None,
     )
 
 
@@ -205,6 +243,43 @@ def on_submit(
     """
     try:
         note = resume_session(graph, db_path, session_id, answer)
+    except FreeLimitReached:
+        return Screen(None, status=FREE_LIMIT)
+    except SessionLost:
+        return Screen(None, status=SESSION_LOST)
+    return screen_after(session_id, note, question, answer)
+
+
+def on_ask(
+    graph: CompiledStateGraph,
+    db_path: Path,
+    session_id: str,
+    question: str,
+    answer: str,
+    book_question: str,
+) -> Screen:
+    """Ask: send your question to the paused session, and show the book's answer.
+
+    The caller has already refused an empty question.
+
+    Args:
+        graph: The compiled study graph.
+        db_path: The tutor's database file.
+        session_id: The tab's session, paused at the "next" pause.
+        question: The study question on screen, kept above its grade.
+        answer: Your answer to it, kept under the question.
+        book_question: What you typed in the Ask the book box.
+
+    Returns:
+        The same turn's screen, with the cited answer (or a message) added.
+        The start screen with a message if the free limit is reached or the
+        session was lost.
+    """
+    try:
+        # The reply wait_for_next expects, with the question under "ask". The
+        # topic is ignored on this path: the next turn's reply sets it again.
+        reply = {"stop": False, "topic": None, "ask": book_question}
+        note = resume_session(graph, db_path, session_id, reply)
     except FreeLimitReached:
         return Screen(None, status=FREE_LIMIT)
     except SessionLost:
@@ -270,6 +345,16 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             passage_box = gr.Textbox(label="The passage", lines=10, interactive=False)
             gr.Markdown(CREDIT)
 
+        # Ask the book: the answer to your last question, and the box to ask
+        # one. Shown only during a session, at the pause after a turn.
+        book_answer_text = gr.Markdown(visible=False)
+        with gr.Column(visible=False) as ask_area:
+            book_question_box = gr.Textbox(
+                label="Ask the book",
+                placeholder="e.g. How is tagging different from classification?",
+            )
+            ask_button = gr.Button("Ask")
+
         # What to study: the same choice at the start and after every turn.
         with gr.Column() as choice_area:
             choice_prompt = gr.Markdown(START_PROMPT)
@@ -291,6 +376,10 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             result_text,
             passage_area,
             passage_box,
+            book_answer_text,
+            ask_area,
+            book_question_box,
+            ask_button,
             choice_area,
             choice_prompt,
             topic_box,
@@ -319,6 +408,12 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 ),
                 passage_area: gr.update(visible=screen.passage is not None),
                 passage_box: gr.update(value=screen.passage or "", label=screen.passage_label),
+                book_answer_text: gr.update(
+                    value=screen.book_answer or "", visible=screen.book_answer is not None
+                ),
+                ask_area: gr.update(visible=in_session and screen.choosing),
+                book_question_box: gr.update(value="", interactive=True),
+                ask_button: gr.update(interactive=True, value="Ask"),
                 choice_area: gr.update(visible=screen.choosing),
                 choice_prompt: NEXT_PROMPT if in_session else START_PROMPT,
                 topic_box: "",
@@ -357,6 +452,26 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 }
             return render(on_submit(graph, db_path, session_id, question, answer))
 
+        def lock_ask() -> dict:
+            """Grey out the question box and Ask the moment Ask is clicked."""
+            return {
+                book_question_box: gr.update(interactive=False),
+                ask_button: gr.update(interactive=False, value="Searching the book…"),
+            }
+
+        def ask_book(session_id: str, question: str, answer: str, book_question: str) -> dict:
+            """Ask: refuse an empty question, else ask the book."""
+            if not book_question.strip():
+                gr.Warning("Type a question for the book first.")
+                # Undo lock_ask, so you can type it.
+                return {
+                    book_question_box: gr.update(interactive=True),
+                    ask_button: gr.update(interactive=True, value="Ask"),
+                }
+            return render(
+                on_ask(graph, db_path, session_id, question, answer, book_question.strip())
+            )
+
         def stop(session_id: str) -> dict:
             """Stop: end the session."""
             return render(on_stop(graph, db_path, session_id))
@@ -374,6 +489,12 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         submit_button.click(lock_submit, outputs=[answer_box, submit_button], queue=False).then(
             submit_answer,
             inputs=[session_state, question_text, answer_box],
+            outputs=everything,
+        )
+        # The same two steps for Ask: grey it out at once, then ask the book.
+        ask_button.click(lock_ask, outputs=[book_question_box, ask_button], queue=False).then(
+            ask_book,
+            inputs=[session_state, question_text, answer_box, book_question_box],
             outputs=everything,
         )
     return page

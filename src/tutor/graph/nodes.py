@@ -23,6 +23,15 @@ The turn, with the keys each node adds:
        │ wait_for_next  PAUSE 2: hands out shown; asks for the next topic, "You choose", or stop
     + topic, stop       (not stopping: back to pick_passage for the next turn)
 
+During the pause after a turn you can also ask the book a question (M2
+concept "Answers grounded in several passages"):
+
+       │ wait_for_next  your reply carries "ask": "How is tagging different…?"
+    + book_question
+       │ ask_book       runs Ask the book's agent loop (tutor.graph.agent)
+    + book_answer
+       │ wait_for_next  PAUSE 2 again: hands out shown and book_answer
+
 Two more nodes sit on the forks: ``not_covered`` packs "the material doesn't
 cover this" as ``shown`` (a typed topic with no passage close enough), and
 ``skip_passage`` saves a passage whose questions failed twice, so it's never
@@ -62,6 +71,7 @@ from tutor.db import (
     skipped_passage_ids,
 )
 from tutor.grading import grade_answer
+from tutor.graph.agent import ask_the_book, build_agent_graph, shown_answer
 from tutor.graph.state import Context, State
 from tutor.llm import UnusableAnswer
 from tutor.questions import write_questions
@@ -333,32 +343,77 @@ def skip_passage(state: State, runtime: Runtime[Context]) -> dict:
     return {}
 
 
+def ask_book(state: State, runtime: Runtime[Context]) -> dict:
+    """Answer the question you typed for Ask the book, and pack what the screen shows for it.
+
+    It runs Ask the book's own graph (``tutor.graph.agent``) from start to
+    end, inside this one step: that graph never pauses, so the study loop
+    simply waits for it, then goes back to the pause after the turn.
+
+    Args:
+        state: Needs ``book_question``.
+        runtime: Gives the database connection and the session id, which the
+            agent's graph uses too (the ask is saved under this session).
+
+    Returns:
+        ``{"book_answer": ...}``: what ``shown_answer()`` packed, or, if the
+        LLM's reply couldn't be used, ``"kind": "failed"`` with a message, so
+        a broken reply costs this one question and not the whole session.
+    """
+    question = state["book_question"]
+    try:
+        final = ask_the_book(build_agent_graph(), runtime.context, question)
+    except UnusableAnswer as error:
+        # Logged in full on the console; the page gets a short message. The
+        # session goes on: you can ask again, or move to the next turn.
+        logger.warning("Ask the book failed for %r: %s", question, error)
+        message = "The LLM's reply couldn't be used, so there's no answer. Try asking again."
+        return {"book_answer": {"question": question, "kind": "failed", "message": message}}
+    return {"book_answer": shown_answer(runtime.context.conn, final)}
+
+
 def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
-    """Pause 2: hand out what the turn shows, then ask for the next topic, "You choose", or stop.
+    """Pause 2: hand out what the turn shows, then take a topic, "You choose", a question, or stop.
 
     It's the same choice as at the start of a session. Your reply sets the
     next turn's ``topic``, so a new topic leads somewhere new (and the same
-    topic typed again moves on to its next-best passage). In M2 and M3,
-    Ask the book, "Grade is wrong" and "Flag" happen during this pause.
+    topic typed again moves on to its next-best passage). During this pause
+    you can also ask the book a question (M2): the reply then carries
+    ``"ask"``, the routing function sends it to ``ask_book``, and this pause
+    comes round again with the answer. In M3, "Grade is wrong" and "Flag"
+    happen here too.
 
     Both paths into this node write ``shown`` first (``show`` after a grade,
     ``not_covered`` otherwise), so the note always describes this turn.
 
     Args:
-        state: Needs ``shown``, which it hands out with the pause.
+        state: Needs ``shown``, and reads ``book_answer`` if there is one;
+            it hands both out with the pause.
         runtime: Unused; every node takes it.
 
     Returns:
-        ``{"stop": ..., "topic": ...}``: from the caller's reply.
+        ``{"stop": ..., "topic": ..., "book_question": ..., "book_answer": None}``:
+        the first three from the caller's reply; ``book_answer`` is cleared
+        once it has been handed out.
     """
     # pause 2.
-    # 1. Call interrupt() with {"pause": "next", "shown": <what to show>}.
-    #    Reading state["shown"] is a harmless read: on resume this line runs
-    #    again and reads the same value.
+    # 1. Call interrupt() with {"pause": "next", "shown": <what to show>,
+    #    "book_answer": <the last question's answer, or None>}. Reading the
+    #    state is a harmless read: on resume this line runs again and reads
+    #    the same values. .get(), because book_answer only exists once
+    #    ask_book or this node has written it.
     #    On resume, it returns the caller's reply: a dict like
     #    {"stop": False, "topic": "gradient descent"}. "topic": None means
-    #    "You choose"; "stop": True means end the session.
-    reply = interrupt({"pause": "next", "shown": state["shown"]})
-    # 2. Return the reply's "stop" and "topic", each under the same key, so the
-    #    routing function can read "stop" and pick_passage the new "topic".
-    return {"stop": reply["stop"], "topic": reply["topic"]}
+    #    "You choose"; "stop": True means end the session; an "ask" key holds
+    #    a question for Ask the book.
+    reply = interrupt(
+        {"pause": "next", "shown": state["shown"], "book_answer": state.get("book_answer")}
+    )
+    # 2. Return the reply's "stop", "topic" and "ask" (as book_question), so
+    #    the routing function can choose, and clear book_answer: it's been shown.
+    return {
+        "stop": reply["stop"],
+        "topic": reply["topic"],
+        "book_question": reply.get("ask"),
+        "book_answer": None,
+    }

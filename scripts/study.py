@@ -13,7 +13,12 @@ shows it, reads what you type, and resumes the graph with it:
     pause "answer": it prints the question and reads your answer
     pause "next":   it prints what the turn shows (the grade and the passage,
                     or a message), then reads the next topic, Enter for
-                    "You choose", or s to stop
+                    "You choose", "? your question" to ask the book, or s
+                    to stop
+
+A question for the book (M2 concept "Answers grounded in several passages")
+runs Ask the book's agent, then the same pause comes round again with the
+cited answer printed, so you can ask another or move on.
 
 The browser page (``src/tutor/api/``) is the other caller: it hands out and
 reads the same notes, one click at a time.
@@ -26,7 +31,8 @@ Each turn usually makes two real LLM calls: one to write a passage's
 questions (only when its pool is empty) and one to grade your answer (none
 when you send the same answer again). A passage whose questions fail is
 written once more, and after a second failure it's skipped and another
-passage is picked, so a bad passage adds up to 2 more calls.
+passage is picked, so a bad passage adds up to 2 more calls. Each question
+for the book adds up to 4 (up to 3 that can order a search, and the answer).
 """
 
 import argparse
@@ -114,16 +120,41 @@ def print_shown(shown: dict) -> None:
         print(passage["text"])
 
 
+def print_book_answer(book_answer: dict) -> None:
+    """At pause 2, print the answer to your last question for the book, with its citations.
+
+    Args:
+        book_answer: ``note["book_answer"]``, what the ``ask_book`` node packed
+            (see ``shown_answer()`` in ``tutor/graph/agent.py``).
+    """
+    print(f"\nYou asked: {book_answer['question']}")
+    if book_answer["kind"] != "answered":
+        # "no_support", "not_covered" or "failed": a message instead of an answer.
+        print(book_answer["message"])
+        return
+    print(book_answer["answer"])
+    print("From the book:")
+    for citation in book_answer["citations"]:
+        print(f'  - {citation["section"]}, page {citation["pages"]}: "{citation["quote"]}"')
+
+
 def read_next() -> dict:
-    """At pause 2, read the next topic, "You choose" (Enter), or stop (s).
+    """At pause 2, read the next topic, "You choose" (Enter), a book question (?), or stop (s).
 
     Returns:
         The reply ``wait_for_next`` expects: ``{"stop": ..., "topic": ...}``,
-        where ``"topic"`` is ``None`` for "You choose".
+        where ``"topic"`` is ``None`` for "You choose", plus ``"ask"`` with
+        the question when the line starts with "?".
     """
-    line = input('\nNext: type a topic, press Enter for "You choose", or s to stop: ').strip()
+    line = input(
+        '\nNext: type a topic, press Enter for "You choose", "? your question" to ask the book, '
+        "or s to stop: "
+    ).strip()
     if line.lower() == "s":
         return {"stop": True, "topic": None}
+    # "?" first: a question for Ask the book. The rest of the line is the question.
+    if line.startswith("?") and line[1:].strip():
+        return {"stop": False, "topic": None, "ask": line[1:].strip()}
     # An empty line means "You choose"; anything else is a topic to search for.
     return {"stop": False, "topic": line or None}
 
@@ -153,7 +184,12 @@ def run_session(conn: sqlite3.Connection, topic: str | None) -> None:
         if note["pause"] == "answer":
             reply = read_answer(note["question"])
         else:
-            print_shown(note["shown"])
+            # After a question for the book, the same turn comes round again:
+            # print only the book's answer, not the grade a second time.
+            if note.get("book_answer"):
+                print_book_answer(note["book_answer"])
+            else:
+                print_shown(note["shown"])
             reply = read_next()
         result = graph.invoke(Command(resume=reply), config, context=context)
 
