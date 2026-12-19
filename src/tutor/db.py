@@ -22,6 +22,8 @@ Tables arrive milestone by milestone (PLAN.md › Data). This module has:
   check looks here before calling the LLM.
 - **skipped_passages** (M1 concept "Conditional edges"): passages whose
   questions failed twice, so the tutor never picks them again.
+- **asks** (M2 concept "Answers grounded in several passages"): one row per
+  Ask the book question, with the answer, what it cited, and how it ended.
 """
 
 import json
@@ -35,6 +37,7 @@ from tutor.ingest.pdf import Paragraph, Topic
 # for type checkers and editors. tutor.questions imports this module, so
 # importing it back at run time would be a circular import.
 if TYPE_CHECKING:
+    from tutor.ask import BookAnswer
     from tutor.grading import Grade
     from tutor.questions import Question
 
@@ -126,6 +129,25 @@ CREATE TABLE IF NOT EXISTS skipped_passages (
     passage_id INTEGER PRIMARY KEY REFERENCES passages(id),
     reason     TEXT    NOT NULL,  -- why, e.g. 'no question passed its quote check in 2 tries'
     skipped_at TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS asks (
+    id                    INTEGER PRIMARY KEY,
+    session_id            TEXT    NOT NULL,  -- the study session (or a scripts/ask.py run)
+    question              TEXT    NOT NULL,  -- your question, exactly as typed
+    -- How it ended: 'answered' (every citation checked out), 'no_support'
+    -- (one didn't, so "I couldn't find support for this answer" was shown) or
+    -- 'not_covered' (no search found a passage close enough).
+    outcome               TEXT    NOT NULL,
+    -- The LLM's whole BookAnswer as JSON: the answer and each citation (the
+    -- passage id and its quote). NULL for 'not_covered': no answer call ran.
+    answer                TEXT,
+    shown_ids             TEXT    NOT NULL,  -- the passage ids the searches handed out: a JSON list
+    searches              INTEGER NOT NULL,  -- how many searches ran, 0 to 3
+    search_prompt_version TEXT    NOT NULL,  -- a hash of prompts/ask_book.md
+    answer_prompt_version TEXT,              -- a hash of prompts/ask_answer.md; NULL with no answer
+    model                 TEXT    NOT NULL,  -- e.g. 'openai/gpt-oss-20b'
+    asked_at              TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
 
@@ -620,3 +642,59 @@ def find_attempt(
         "ORDER BY id DESC LIMIT 1",
         (question_id, tidied_answer, prompt_version, model, settings),
     ).fetchone()
+
+
+def save_ask(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    question: str,
+    outcome: str,
+    answer: "BookAnswer | None",
+    shown_ids: list[int],
+    searches: int,
+    search_prompt_version: str,
+    answer_prompt_version: str | None,
+    model: str,
+) -> int:
+    """Save one Ask the book question: what was asked, the answer, and how it ended.
+
+    The arguments are keyword-only (the ``*``), since several are strings
+    that would be easy to pass in the wrong order.
+
+    Args:
+        conn: An open connection.
+        session_id: The study session (or the ``scripts/ask.py`` run).
+        question: Your question, exactly as typed.
+        outcome: "answered", "no_support" or "not_covered".
+        answer: The LLM's BookAnswer, saved whole as JSON, or None when no
+            answer call ran.
+        shown_ids: The passage ids the searches handed out.
+        searches: How many searches ran.
+        search_prompt_version: The version of ``prompts/ask_book.md``.
+        answer_prompt_version: The version of ``prompts/ask_answer.md``, or
+            None when no answer call ran.
+        model: The Ask the book model.
+
+    Returns:
+        The new row's id.
+    """
+    with conn:
+        cursor = conn.execute(
+            "INSERT INTO asks (session_id, question, outcome, answer, shown_ids, searches, "
+            "search_prompt_version, answer_prompt_version, model) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                question,
+                outcome,
+                # model_dump_json() turns the whole BookAnswer into one JSON string.
+                answer.model_dump_json() if answer is not None else None,
+                json.dumps(shown_ids),
+                searches,
+                search_prompt_version,
+                answer_prompt_version,
+                model,
+            ),
+        )
+    return cursor.lastrowid

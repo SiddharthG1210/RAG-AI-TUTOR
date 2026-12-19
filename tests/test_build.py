@@ -40,6 +40,7 @@ from tutor.graph.build import (
 )
 from tutor.graph.state import Context
 from tutor.ingest.pdf import Paragraph, Topic
+from tutor.llm import UnusableAnswer
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="correct")
 SESSION = "session-1"
@@ -47,6 +48,10 @@ STOP = {"stop": True, "topic": None}
 """The reply to the "next" pause that ends the session."""
 YOU_CHOOSE = {"stop": False, "topic": None}
 """The reply to the "next" pause that starts another turn with "You choose"."""
+ASK = {"stop": False, "topic": None, "ask": "How is tagging different from classification?"}
+"""The reply to the "next" pause that asks the book a question (M2)."""
+BOOK_ANSWER = {"question": ASK["ask"], "kind": "not_covered", "message": "…", "searches": 1}
+"""What the fake Ask the book hands the study loop to show."""
 
 
 def passages(count: int = 1) -> sqlite3.Connection:
@@ -167,10 +172,18 @@ def test_route_after_pick_question(
     assert route_after_pick_question(state) == expected
 
 
-@pytest.mark.parametrize(("stop", "expected"), [(True, END), (False, "pick_passage")])
-def test_route_after_wait_for_next(stop: bool, expected: str) -> None:
-    """Stop → the end of the session; anything else → the next turn."""
-    assert route_after_wait_for_next({"stop": stop}) == expected
+@pytest.mark.parametrize(
+    ("stop", "book_question", "expected"),
+    [
+        (True, None, END),
+        (False, None, "pick_passage"),
+        (False, "What is tagging?", "ask_the_book"),
+    ],
+)
+def test_route_after_wait_for_next(stop: bool, book_question: str | None, expected: str) -> None:
+    """Stop → the end; a question for the book → Ask the book; anything else → the next turn."""
+    state = {"stop": stop, "book_question": book_question}
+    assert route_after_wait_for_next(state) == expected
 
 
 def test_every_name_a_route_returns_is_a_node() -> None:
@@ -189,6 +202,7 @@ def test_every_name_a_route_returns_is_a_node() -> None:
         route_after_pick_question({"question_id": None, "write_tries": 2}),
         route_after_wait_for_next({"stop": True}),
         route_after_wait_for_next({"stop": False}),
+        route_after_wait_for_next({"stop": False, "book_question": "What is tagging?"}),
     }
     assert returned <= node_names
 
@@ -334,6 +348,84 @@ def test_a_topic_the_material_doesnt_cover_asks_for_another(
                 "kind": "not_covered",
                 "message": "The material doesn't cover this: 'pizza recipes'.",
             },
+            "book_answer": None,
         }
     ]
     assert final["passage_id"] is None
+
+
+# --- Ask the book during the pause (M2) ----------------------------------------------
+
+
+def fake_ask_the_book(monkeypatch: pytest.MonkeyPatch, steps: list[str]) -> None:
+    """Swap Ask the book's agent, inside the study loop's nodes, for a fake that logs each question.
+
+    Args:
+        monkeypatch: pytest's fixture.
+        steps: The list the fake appends what it did to.
+    """
+
+    def fake_ask(graph: Any, context: Context, question: str) -> dict:
+        steps.append(f"ask {question!r}")
+        return {"question": question}
+
+    monkeypatch.setattr(nodes, "build_agent_graph", lambda: None)
+    monkeypatch.setattr(nodes, "ask_the_book", fake_ask)
+    monkeypatch.setattr(nodes, "shown_answer", lambda conn, final: BOOK_ANSWER)
+
+
+def test_a_question_for_the_book_pauses_again_with_its_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a grade: ask → the agent runs → the same pause again, with the grade and the answer."""
+    conn = passages()
+    passage_id = list_passages(conn)[0]["id"]
+    steps: list[str] = []
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, steps)
+    fake_ask_the_book(monkeypatch, steps)
+
+    run(conn, None, ["it is easier", ASK, STOP], notes)
+
+    assert steps == [f"write {passage_id}", f"grade {passage_id}", f"ask {ASK['ask']!r}"]
+    # Pause 2, then pause 2 again: the same grade, now with the book's answer.
+    assert [note["pause"] for note in notes] == ["answer", "next", "next"]
+    assert notes[1]["book_answer"] is None
+    assert notes[2]["shown"] == notes[1]["shown"]
+    assert notes[2]["book_answer"] == BOOK_ANSWER
+
+
+def test_the_books_answer_is_not_shown_again_under_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ask, then Next: the next turn's pause hands out no book answer."""
+    conn = passages(count=2)
+    steps: list[str] = []
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, steps)
+    fake_ask_the_book(monkeypatch, steps)
+
+    run(conn, None, ["answer one", ASK, YOU_CHOOSE, "answer two", STOP], notes)
+
+    next_pauses = [note for note in notes if note["pause"] == "next"]
+    assert [note["book_answer"] is not None for note in next_pauses] == [False, True, False]
+
+
+def test_an_unusable_reply_costs_the_question_not_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken LLM reply during Ask the book shows a message, and the session goes on."""
+    conn = passages()
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, [])
+
+    def broken_ask(graph: Any, context: Context, question: str) -> dict:
+        raise UnusableAnswer("not JSON")
+
+    monkeypatch.setattr(nodes, "build_agent_graph", lambda: None)
+    monkeypatch.setattr(nodes, "ask_the_book", broken_ask)
+
+    final = run(conn, None, ["it is easier", ASK, STOP], notes)
+
+    assert notes[2]["book_answer"]["kind"] == "failed"
+    assert final["stop"] is True

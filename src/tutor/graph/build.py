@@ -22,6 +22,7 @@ rules: code is in charge).
                            └─ none, 2nd try ─────► skip_the_passage → pick_passage
 
             wait_for_next ─┬─ go on ─────────────► pick_passage (the next turn)
+                           ├─ a question ────────► ask_the_book → wait_for_next (M2)
                            └─ stop ──────────────► END
 
 ``ask_question`` and ``wait_for_next`` pause the graph with ``interrupt()``. A
@@ -37,6 +38,7 @@ from langgraph.graph.state import CompiledStateGraph
 from tutor.graph.nodes import (
     MAX_WRITE_TRIES,
     ask,
+    ask_book,
     grade,
     not_covered,
     pick_passage,
@@ -115,19 +117,25 @@ def route_after_pick_question(state: State) -> str:
 
 
 def route_after_wait_for_next(state: State) -> str:
-    """Choose what follows the pause after a turn: the next turn, or the end of the session.
+    """Choose what follows the pause after a turn: Ask the book, the next turn, or the end.
 
     Args:
-        state: The state just after ``wait_for_next``; reads ``stop``.
+        state: The state just after ``wait_for_next``; reads ``stop`` and
+            ``book_question``.
 
     Returns:
-        ``"pick_passage"`` for the next turn, or ``END`` (LangGraph's name
-        for the end, the string ``"__end__"``) to stop.
+        ``"ask_the_book"`` for a question, ``"pick_passage"`` for the next
+        turn, or ``END`` (LangGraph's name for the end, the string
+        ``"__end__"``) to stop.
     """
     # 1. You chose to stop (stop is True) → END.
     if state["stop"]:
         choice = END
-    # 2. Otherwise → the node that picks the next turn's passage.
+    # 2. You typed a question for the book → the node that answers it; then
+    #    the same pause comes round again.
+    elif state.get("book_question"):
+        choice = "ask_the_book"
+    # 3. Otherwise → the node that picks the next turn's passage.
     else:
         choice = "pick_passage"
     return choice
@@ -151,6 +159,7 @@ def build_graph() -> CompiledStateGraph:
     builder.add_node("topic_not_covered", not_covered)
     builder.add_node("skip_the_passage", skip_passage)
     builder.add_node("wait_for_next", wait_for_next)
+    builder.add_node("ask_the_book", ask_book)
     builder.add_edge(START, "pick_passage")
     builder.add_conditional_edges("pick_passage", route_after_pick_passage)
     builder.add_conditional_edges("pick_question", route_after_pick_question)
@@ -160,5 +169,6 @@ def build_graph() -> CompiledStateGraph:
     builder.add_edge("grades", "show_results")
     builder.add_edge("show_results", "wait_for_next")
     builder.add_conditional_edges("wait_for_next", route_after_wait_for_next)
+    builder.add_edge("ask_the_book", "wait_for_next")
 
     return builder.compile(checkpointer=make_checkpointer())
