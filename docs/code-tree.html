@@ -115,7 +115,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
 
 <div class="wrap">
   <header>
-    <p class="eyebrow">RAG-AI-TUTOR · the code on main, 19 December 2026 (after the ask-answers pull request was merged)</p>
+    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/marks-flags, 19 December 2026 (M3 concept “Capturing your feedback”)</p>
     <h1>Study Tutor <span class="mark">Code Tree</span></h1>
     <p class="lede">Every file and every function, in plain words. Start with the chains to see which functions call which, then look anything up in the tree.</p>
     <div class="tools">
@@ -144,7 +144,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
     <p class="nomatch" id="nomatch" hidden>Nothing matches that word.</p>
   </section>
 
-  <footer>Drawn from the code on <code>main</code> after the ask-answers pull request. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
+  <footer>Drawn from the code on <code>feat/marks-flags</code>, 19 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
 </div>
 
 <script>
@@ -196,8 +196,9 @@ const CHAINS = [
       ["grade_answer", "starts here with a question row and your typed answer"],
       ["get_passage", "the question’s own passage, by the id stored with the question"],
       ["tidy_answer", "your answer → lowercase, extra spaces removed"],
+      ["find_marked_attempt", "this exact answer given your own grade before? → hand back that attempt with your grade and stop (whatever prompt or model graded it)"],
       ["load_prompt", "the grader’s instructions + their version"],
-      ["find_attempt", "this exact answer graded before? → reuse that grade and stop"],
+      ["find_attempt", "this exact answer graded before, with this prompt, model and settings? → reuse that grade and stop"],
       ["complete_structured", "one LLM call → a Grade: quotes, missing, wrong, extras, verdict"],
       ["quote_in_passage", "every quote really in the passage? → supported or not"],
       ["save_attempt", "the graded answer → the attempts table"]
@@ -253,10 +254,25 @@ const CHAINS = [
       ["route_after_pick_question", "a question → ask_question; none after 1 write → pick_question again; none after 2 → skip_the_passage, then pick_passage"],
       ["ask", "PAUSE 1: interrupt() hands the question out to run_session; on resume it returns your answer; adds answer"],
       ["grade", "grade_answer(), then mark_question_used(); adds result"],
-      ["show", "packs the verdict, what’s missing or wrong, the quotes and the passage with its pages; adds shown"],
-      ["wait_for_next", "PAUSE 2: hands out shown (and book_answer, if you just asked the book), and asks “what next?”; on resume your reply sets topic, stop and book_question"],
-      ["route_after_wait_for_next", "stop → END; a question for the book → ask_the_book; otherwise → pick_passage, for the next turn with the new topic"],
-      ["ask_book", "runs the Ask the book chain on book_question → adds book_answer, then back to wait_for_next (PAUSE 2 again)"]
+      ["show", "pack_shown(): the verdict, what’s missing or wrong, the quotes, your grade and flag, the grade picker’s choices and the passage with its pages; adds shown"],
+      ["wait_for_next", "PAUSE 2: hands out shown (and book_answer, if you just asked the book), and asks “what next?”; on resume your reply sets topic, stop, book_question and feedback"],
+      ["route_after_wait_for_next", "stop → END; a question for the book → ask_the_book; your grade or a flag → save_feedback; otherwise → pick_passage, for the next turn with the new topic"],
+      ["ask_book", "runs the Ask the book chain on book_question → adds book_answer, then back to wait_for_next (PAUSE 2 again)"],
+      ["save_feedback", "your grade → correct_grade() saves it in marks; a flag → flag_question() saves it in flags; replaces result and shown (repacked by pack_shown()), then back to wait_for_next (PAUSE 2 again)"]
+    ]
+  },
+  {
+    title: "Your feedback on a turn",
+    when: "At the pause after a grade: “Your feedback” on the page (Save my grade, Flag), or w / f in scripts/study.py",
+    steps: [
+      ["wait_for_next", "your reply carries {\"grade\": \"partly correct\"} or {\"flag\": {reason, note}} → adds feedback"],
+      ["route_after_wait_for_next", "feedback → save_feedback"],
+      ["save_feedback", "starts with feedback, plus the turn’s result, question_id and passage_id; refuses a turn with no grade"],
+      ["correct_grade", "your grade: checked against the 3 verdicts; the tutor’s own supported verdict means you agree → your verdict, or None"],
+      ["save_mark", "→ the marks table, one row per attempt (a second choice replaces the first)"],
+      ["flag_question", "a flag: the reason checked against the 4, the note trimmed"],
+      ["save_flag", "→ the flags table, one row per question; next_unused_question() leaves it out from now on"],
+      ["pack_shown", "the turn’s screen again, with your grade, the flag and the picker’s new choices → shown; back to PAUSE 2"]
     ]
   },
   {
@@ -274,6 +290,7 @@ const CHAINS = [
       ["result_markdown", "shown → the verdict, what’s missing, wrong or extra, and the quotes, as Markdown"],
       ["on_ask", "Ask, greyed out while the book is searched: resume_session() with your question under “ask” → the same turn, plus the answer"],
       ["book_answer_markdown", "book_answer → your question, the answer and “From the book” with each section, page and quote, as Markdown"],
+      ["on_feedback", "Save my grade / Flag, in the “Your feedback” section: resume_session() with “grade” or “flag” → the same turn, with your grade or the flag under the verdict"],
       ["on_stop", "Stop: resumes with stop, so the graph ends → the start screen"]
     ]
   }
@@ -301,12 +318,18 @@ const TREE = [
         { kind: "fn", sig: "save_questions(conn, passage_id, questions, prompt_version)", say: "Adds checked questions to a passage’s pool, with the version of the prompt that wrote them." },
         { kind: "fn", sig: "list_questions(conn, passage_id)", say: "Gives back every question ever written for a passage, used or not." },
         { kind: "fn", sig: "get_question(conn, question_id)", say: "Gives back one question, by its id." },
-        { kind: "fn", sig: "next_unused_question(conn, passage_id)", say: "Gives back a passage’s oldest question not asked yet, or nothing when its pool is empty." },
+        { kind: "fn", sig: "next_unused_question(conn, passage_id)", say: "Gives back a passage’s oldest question not asked or flagged yet, or nothing when its pool is empty." },
         { kind: "fn", sig: "mark_question_used(conn, question_id)", say: "Marks a question as asked, once its answer is graded, so it never comes back." },
         { kind: "fn", sig: "log_llm_call(conn, model, purpose, …)", say: "Writes down one LLM call: which model, what for, how many tokens, how many seconds." },
         { kind: "fn", sig: "save_attempt(conn, question_id, session_id, answer, …)", say: "Saves one graded answer: the answer, its grade, whether its quotes checked out, and the prompt version, model and settings." },
         { kind: "fn", sig: "find_attempt(conn, question_id, tidied_answer, …)", say: "The same-answer check: finds an earlier supported attempt with exactly this answer, prompt version, model and settings." },
-        { kind: "fn", sig: "save_ask(conn, *, session_id, question, outcome, …)", say: "Saves one Ask the book question: how it ended, the answer with its citations, the ids shown, the searches and both prompt versions." }
+        { kind: "fn", sig: "save_ask(conn, *, session_id, question, outcome, …)", say: "Saves one Ask the book question: how it ended, the answer with its citations, the ids shown, the searches and both prompt versions." },
+        { kind: "fn", sig: "get_attempt(conn, attempt_id)", say: "Gives back one graded answer, by its id." },
+        { kind: "fn", sig: "save_mark(conn, attempt_id, your_verdict)", say: "Saves your verdict on an attempt’s grade (or that you agree, with None), replacing any earlier mark." },
+        { kind: "fn", sig: "find_marked_attempt(conn, question_id, tidied_answer)", say: "Your grade wins: finds an earlier attempt with exactly this answer that you gave your own grade, whatever prompt or model graded it." },
+        { kind: "fn", sig: "get_mark(conn, attempt_id)", say: "Gives back the mark on one attempt, or nothing." },
+        { kind: "fn", sig: "save_flag(conn, question_id, reason, note)", say: "Flags a question with a reason and a note, replacing any earlier flag." },
+        { kind: "fn", sig: "get_flag(conn, question_id)", say: "Gives back the flag on one question, or nothing." }
       ]},
       { name: "llm.py", what: "The only door to the LLM: loads prompts, makes the call (with a fixed shape, or with tools), copes with limits, logs tokens.", items: [
         { kind: "shape", sig: "FreeLimitReached", say: "The error raised when Groq’s free limit is used up and waiting didn’t help." },
@@ -336,9 +359,16 @@ const TREE = [
       ]},
       { name: "grading.py", what: "Grades a typed answer against its question’s passage, and reuses the grade for a repeated answer.", items: [
         { kind: "shape", sig: "Grade", say: "What the grader LLM must return, in this order: quotes, missing, wrong, extras, and the verdict last." },
-        { kind: "shape", sig: "GradedAnswer", say: "What grading hands back: the grade, whether its quotes checked out, and whether it was reused." },
+        { kind: "shape", sig: "GradedAnswer", say: "What grading hands back: the grade, whether its quotes checked out, whether it was reused, and your own verdict if you gave one.", subs: [
+          { kind: "fn", sig: "final_verdict", say: "The verdict that counts: yours if you gave one, else the tutor’s if it’s supported, else none." }
+        ]},
         { kind: "fn", sig: "tidy_answer(answer)", say: "Lowercases an answer and tidies its spaces, for the same-answer check." },
-        { kind: "fn", sig: "grade_answer(conn, question, answer, session_id)", say: "Reuses the grade of a repeated answer, or makes one LLM call, checks the grade’s quotes, and saves the attempt." }
+        { kind: "fn", sig: "grade_answer(conn, question, answer, session_id)", say: "Gives back your grade for a repeated answer you corrected, or reuses the tutor’s grade, or makes one LLM call, checks the grade’s quotes, and saves the attempt." }
+      ]},
+      { name: "feedback.py", what: "Your feedback on a turn: your grade on its attempt, and a flag with one of 4 reasons on its question.", items: [
+        { kind: "fn", sig: "grade_choices(tutor_verdict, your_verdict)", say: "The verdicts the grade picker offers: every one except the grade now in force." },
+        { kind: "fn", sig: "correct_grade(conn, attempt_id, verdict)", say: "Checks your verdict and saves it as a mark; picking the tutor’s own verdict again means you agree." },
+        { kind: "fn", sig: "flag_question(conn, question_id, reason, note)", say: "Checks the reason is one of the 4, trims the note, and saves the flag, so the question is never asked again." }
       ]},
       { name: "ask.py", what: "Ask the book: the search_book tool, running a search the LLM asked for, and the cited answer with every citation checked.", items: [
         { kind: "shape", sig: "SearchBook", say: "The search_book tool’s one argument, query. Its docstring is the tool’s description: the LLM reads it to decide when to search." },
@@ -422,7 +452,7 @@ const TREE = [
     folder: "src/tutor/graph/", note: "the study loop: one turn, step by step",
     files: [
       { name: "state.py", what: "What a turn carries from step to step, and the database connection every step can reach.", items: [
-        { kind: "shape", sig: "State", say: "The keys a turn carries: your topic, the passage’s id, the question’s id, how many times its questions were written, your answer, the grade, what the turn shows, why no passage was found, whether you chose to stop, and a question for the book with what its answer shows." },
+        { kind: "shape", sig: "State", say: "The keys a turn carries: your topic, the passage’s id, the question’s id, how many times its questions were written, your answer, the grade, what the turn shows, why no passage was found, whether you chose to stop, a question for the book with what its answer shows, and your feedback waiting to be saved." },
         { kind: "shape", sig: "Context", say: "Holds the open database connection and the session’s id, handed over with every call; every step reads them as runtime.context." }
       ]},
       { name: "nodes.py", what: "The steps of a turn: each reads the state, calls a tool, and returns its new keys.", items: [
@@ -430,18 +460,20 @@ const TREE = [
         { kind: "fn", sig: "pick_question(state, runtime)", say: "Picks the passage’s next unused question, writing a pool first if it’s empty and counting the try; None if none passed." },
         { kind: "fn", sig: "ask(state, runtime)", say: "Pause 1: hands the question out with interrupt(), and takes your answer back in when the graph is resumed." },
         { kind: "fn", sig: "grade(state, runtime)", say: "Grades your answer, saving the session id with the attempt, then marks the question as asked." },
-        { kind: "fn", sig: "show(state, runtime)", say: "Packs what the turn shows: the verdict, what’s missing, wrong or extra, and the quotes (or “I couldn’t find support for this grade”), plus the passage with its section and pages." },
+        { kind: "fn", sig: "pack_shown(conn, passage_id, question_id, result)", say: "Packs what a graded turn shows: the verdict, what’s missing, wrong or extra, and the quotes (or “I couldn’t find support for this grade”), your grade and flag, the grade picker’s choices, and the passage with its section and pages." },
+        { kind: "fn", sig: "show(state, runtime)", say: "Packs what the turn shows after a grade, with pack_shown()." },
         { kind: "fn", sig: "not_covered(state, runtime)", say: "Packs “the material doesn’t cover this”, or “nothing new on it this session” when every close passage was already asked." },
         { kind: "fn", sig: "skip_passage(state, runtime)", say: "Saves a passage whose questions failed twice as skipped, so it’s never picked again, and logs a warning." },
         { kind: "fn", sig: "ask_book(state, runtime)", say: "Runs Ask the book’s agent on the question you typed and packs what the screen shows; a broken LLM reply costs this question, not the session." },
-        { kind: "fn", sig: "wait_for_next(state, runtime)", say: "Pause 2: hands out what the turn shows (and the book’s answer, if you just asked), then takes your reply (the next topic, “You choose”, a question for the book, or stop) and puts it in the state." }
+        { kind: "fn", sig: "save_feedback(state, runtime)", say: "Saves your grade on the turn’s attempt or a flag on its question, then packs the screen again; refuses a turn with no grade." },
+        { kind: "fn", sig: "wait_for_next(state, runtime)", say: "Pause 2: hands out what the turn shows (and the book’s answer, if you just asked), then takes your reply (the next topic, “You choose”, a question for the book, your grade, a flag, or stop) and puts it in the state." }
       ]},
       { name: "build.py", what: "The wiring: which steps exist, in what order they run, and where the turn forks.", items: [
         { kind: "fn", sig: "route_after_pick_passage(state)", say: "After a passage is picked: on to pick_question, or to topic_not_covered when there’s none." },
         { kind: "fn", sig: "make_checkpointer()", say: "Makes the in-memory store where a paused graph’s state waits, allowed to rebuild Grade and GradedAnswer." },
         { kind: "fn", sig: "route_after_pick_question(state)", say: "After a question is picked: ask it, write the questions once more, or skip the passage after 2 failed tries." },
-        { kind: "fn", sig: "route_after_wait_for_next(state)", say: "After the pause at the end of a turn: END if you chose to stop, ask_the_book for a question, otherwise pick_passage for the next turn." },
-        { kind: "fn", sig: "build_graph()", say: "Adds the nine steps (pick_passage, pick_question, ask_question, grades, show_results, topic_not_covered, skip_the_passage, wait_for_next, ask_the_book), joins them with edges and the three forks, and compiles the graph with a checkpointer." }
+        { kind: "fn", sig: "route_after_wait_for_next(state)", say: "After the pause at the end of a turn: END if you chose to stop, ask_the_book for a question, save_feedback for your grade or a flag, otherwise pick_passage for the next turn." },
+        { kind: "fn", sig: "build_graph()", say: "Adds the ten steps (pick_passage, pick_question, ask_question, grades, show_results, topic_not_covered, skip_the_passage, wait_for_next, ask_the_book, save_feedback), joins them with edges and the three forks, and compiles the graph with a checkpointer." }
       ]},
       { name: "agent.py", what: "Ask the book’s agent loop: the LLM picks each next step (search again, or answer), code runs it, stops it at 3 searches, and writes the checked answer.", items: [
         { kind: "shape", sig: "AgentState", say: "The keys one Ask the book chat carries: the chat itself (messages), the ids of the passages shown, how many searches have run, your question, the answer and how it ended." },
@@ -467,15 +499,17 @@ const TREE = [
         { kind: "helper", sig: "_run(graph, db_path, session_id, graph_input)", say: "Runs the graph once on a connection of its own, closes it, and gives back the pause note it stopped at." }
       ]},
       { name: "ui.py", what: "The Gradio page: its boxes and buttons, what each click does, and what the screen shows.", items: [
-        { kind: "shape", sig: "Screen", say: "What the page shows after a click, as plain values: the session, a status line, the question and your answer, the grade, the passage, the book’s answer, and whether you can type or choose." },
-        { kind: "fn", sig: "result_markdown(shown)", say: "Writes the grade as Markdown (the verdict, then what’s missing, wrong or extra, and the quotes), or the message shown instead of one." },
+        { kind: "shape", sig: "Screen", say: "What the page shows after a click, as plain values: the session, a status line, the question and your answer, the grade, the passage, the book’s answer, the grade picker’s choices and title, and whether you can type or choose." },
+        { kind: "fn", sig: "result_markdown(shown)", say: "Writes the grade as Markdown (the verdict, your grade and flag, then what’s missing, wrong or extra, and the quotes), or the message shown instead of one." },
+        { kind: "fn", sig: "feedback_lines(shown)", say: "Writes your grade and the question’s flag as Markdown lines, if there are any." },
         { kind: "fn", sig: "book_answer_markdown(book_answer)", say: "Writes the book’s answer as Markdown: your question, the answer, and each citation’s section, page and quote; or the message instead." },
         { kind: "fn", sig: "screen_after(session_id, note, question, answer)", say: "Turns a pause note into a Screen: the question to answer, or the grade, the passage, the book’s answer and the choice of what’s next." },
         { kind: "fn", sig: "on_study(graph, db_path, session_id, topic)", say: "Study this topic or You choose: starts a session, or resumes the paused one with the next topic." },
         { kind: "fn", sig: "on_submit(graph, db_path, session_id, …)", say: "Submit: resumes the session with your answer, and shows its grade and passage." },
         { kind: "fn", sig: "on_ask(graph, db_path, session_id, …)", say: "Ask: resumes the paused session with your question for the book, and shows the same turn with the cited answer added." },
+        { kind: "fn", sig: "on_feedback(graph, db_path, session_id, …)", say: "Save my grade or Flag: resumes the paused session with your feedback, and shows the same turn with it saved." },
         { kind: "fn", sig: "on_stop(graph, db_path, session_id)", say: "Stop: ends the session and goes back to the start screen." },
-        { kind: "fn", sig: "build_page(graph, db_path)", say: "Lays out the boxes and buttons and connects each click to its handler. Inside it, render() turns a Screen into the boxes’ new values, and lock_submit() and lock_ask() grey out Submit and Ask the moment they’re clicked." }
+        { kind: "fn", sig: "build_page(graph, db_path)", say: "Lays out the boxes and buttons and connects each click to its handler. Inside it, render() turns a Screen into the boxes’ new values, lock_submit() and lock_ask() grey out Submit and Ask the moment they’re clicked, and save_grade() and flag() refuse a click with nothing picked." }
       ]},
       { name: "main.py", what: "The web app: one FastAPI server, with the study page mounted at /.", items: [
         { kind: "fn", sig: "create_app(db_path)", say: "Checks the database and the key, builds the graph once for the whole server, and mounts the page in a FastAPI app." }
@@ -529,9 +563,11 @@ const TREE = [
         { kind: "fn", sig: "main()", say: "Opens the database and runs one session; prints “free limit reached” if Groq’s free tier runs out." },
         { kind: "fn", sig: "run_session(conn, topic)", say: "Starts the graph with a new session id, then at every pause shows what it handed out, reads your reply and resumes it, until it ends." },
         { kind: "fn", sig: "read_answer(question)", say: "Prints the question and reads your answer, asking again if it’s empty." },
-        { kind: "fn", sig: "print_shown(shown)", say: "Prints what the turn shows: the grade and the passage, or the message shown instead." },
+        { kind: "fn", sig: "print_shown(shown)", say: "Prints what the turn shows: the grade, your grade and flag, and the passage, or the message shown instead." },
+        { kind: "fn", sig: "print_feedback(shown)", say: "Prints your grade and the question’s flag, if there are any." },
+        { kind: "fn", sig: "pick_one(options, prompt)", say: "Prints numbered options and reads a number, asking again until it’s one of them." },
         { kind: "fn", sig: "print_book_answer(book_answer)", say: "Prints the answer to your question for the book, with its citations, or the message instead." },
-        { kind: "fn", sig: "read_next()", say: "Reads the next topic, Enter for “You choose”, “? your question” for the book, or s to stop." },
+        { kind: "fn", sig: "read_next(shown)", say: "Reads the next topic, Enter for “You choose”, “? your question” for the book, w for your grade, f to flag the question, or s to stop." },
         { kind: "fn", sig: "parse_args()", say: "Reads the command-line options, like --topic." }
       ]},
       { name: "ask.py", what: "Ask the book one question in the terminal, and see every step of the agent loop and the cited answer.", items: [
