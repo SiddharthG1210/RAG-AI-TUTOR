@@ -7,7 +7,7 @@
   "footer": "Drawn from PLAN.md as of 19 December 2026. Study material: Dive into Deep Learning by Zhang, Lipton, Li and Smola, CC BY-SA 4.0.",
   "unit": "concepts",
   "asOfTitle": "Show the tutor as of",
-  "start": "m2-3",
+  "start": "m3-1",
   "milestones": [
     {"n": 0, "short": "Setup", "title": "Setup", "ver": "", "items": [
       {"id": "m0-1", "name": "Tooling: uv, ruff and pytest", "who": null, "youLabel": "you did", "claudeLabel": "Claude did", "why": "One command builds the same environment on your laptop and on CI.", "you": "Ran `uv sync`, `uv run pytest` and the ruff checks.", "claude": "`pyproject.toml`, `.python-version` and the smoke test.", "files": ["pyproject", "uvlock", "pyver", "tests"], "tools": ["uv", "ruff", "pytest"]},
@@ -34,7 +34,7 @@
       {"id": "m2-4", "num": 4, "name": "Hybrid search", "who": "you", "optional": true, "why": "Keyword search catches exact terms that meaning search can miss.", "you": "Reciprocal rank fusion: merging the keyword ranking with the embedding ranking.", "claude": "Keyword search with SQLite FTS5, the hybrid `search_book`, a comparison on the retrieval check.", "files": ["keyword", "search", "s-check"], "tools": ["fts5", "numpy", "bge"]}
     ]},
     {"n": 3, "short": "Feedback + multiple choice", "title": "Your feedback, the grading report, multiple choice", "ver": "v0.3.0", "items": [
-      {"id": "m3-1", "num": 1, "name": "Capturing your feedback", "who": "claude", "why": "Your corrections feed scheduling and the same-answer check.", "you": "", "claude": "“Grade is wrong” with a grade picker, “Flag” with 4 reasons, the marks and flags tables.", "files": ["feedback", "ui", "dbpy"], "tools": ["sqlite", "gradio"]},
+      {"id": "m3-1", "num": 1, "name": "Capturing your feedback", "who": "claude", "why": "Your corrections feed scheduling and the same-answer check.", "you": "", "claude": "“Grade is wrong” with a grade picker, “Flag” with 4 reasons and a note, the marks and flags tables, the `save_feedback` step at the pause after a grade. Flagged questions leave the pool. Your grade feeds the same-answer check and outlives a change to the grader.", "files": ["feedback", "grading", "nodes", "build", "state", "ui", "s-study", "dbpy", "tests", "d-db"], "tools": ["sqlite", "langgraph", "gradio", "pytest"]},
       {"id": "m3-2", "num": 2, "name": "Measuring the grader", "who": "you", "why": "An honest number for how good the grader is.", "you": "The agreement calculation on sampled grades, and a table of the tutor’s grade vs. yours.", "claude": "An agree or disagree question on every 4th grade, and the report page.", "files": ["report"], "tools": ["sqlite"]},
       {"id": "m3-3", "num": 3, "name": "Multiple-choice questions", "who": "you", "why": "Quicker reviews, graded in code with zero LLM calls.", "you": "The MC prompt and schema.", "claude": "Grading MC in code, an MC pool per passage, the typed/MC/mixed choice, the options UI.", "files": ["mc", "p-mc", "ui"], "tools": ["groq", "pydantic", "gradio"]},
       {"id": "m3-4", "num": 4, "name": "Growing the regression set", "who": "you", "why": "Catches a grader-prompt change that makes grading worse.", "you": "About 10 more answers, picked from grades you disagreed with, and the grade each should get.", "claude": "Adding them to the set `scripts/regrade.py` runs.", "files": ["s-regrade"], "tools": ["groq"]},
@@ -136,7 +136,7 @@
     {"id": "grading", "name": "grading.py", "f": "core", "ms": 1, "tools": ["groq", "sqlite"], "what": "Grades typed answers against the passage, and reuses the grade for a repeated answer."},
     {"id": "ask", "name": "ask.py", "f": "core", "ms": 2, "tools": ["groq", "pydantic"], "what": "The `search_book` tool, the `BookAnswer` schema and the citation checks."},
     {"id": "mc", "name": "mc.py", "f": "core", "ms": 3, "tools": ["groq"], "what": "Multiple-choice pools; MC answers are graded in code."},
-    {"id": "feedback", "name": "feedback.py", "f": "core", "ms": 3, "tools": ["sqlite"], "what": "“Grade is wrong” and flags."},
+    {"id": "feedback", "name": "feedback.py", "f": "core", "ms": 3, "tools": ["sqlite"], "what": "“Grade is wrong” (your grade, saved as a mark on the attempt) and flags (one of 4 reasons, on the question), checked before saving."},
     {"id": "report", "name": "report.py", "f": "core", "ms": 3, "tools": ["sqlite"], "what": "The grading report: agreement on sampled grades, the grade table, flags by reason."},
     {"id": "scheduling", "name": "scheduling.py", "f": "core", "ms": 4, "tools": ["fsrs", "sqlite"], "what": "One FSRS card per passage, and the due-review queue."},
     {"id": "mistakes", "name": "mistakes.py", "f": "core", "ms": 5, "tools": ["sqlite", "bge", "numpy"], "what": "Mistake tags, and spotting mix-ups with retrieval."},

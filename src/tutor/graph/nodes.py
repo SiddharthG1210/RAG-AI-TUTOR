@@ -32,6 +32,15 @@ concept "Answers grounded in several passages"):
     + book_answer
        │ wait_for_next  PAUSE 2 again: hands out shown and book_answer
 
+During the same pause you can also give your feedback (M3 concept
+"Capturing your feedback"):
+
+       │ wait_for_next  your reply carries "grade": "partly correct", or "flag": {...}
+    + feedback
+       │ save_feedback  saves your grade (marks) or the flag (flags)
+    + result (with your verdict), shown (repacked), feedback cleared
+       │ wait_for_next  PAUSE 2 again: hands out the repacked shown
+
 Two more nodes sit on the forks: ``not_covered`` packs "the material doesn't
 cover this" as ``shown`` (a typed topic with no passage close enough), and
 ``skip_passage`` saves a passage whose questions failed twice, so it's never
@@ -55,12 +64,15 @@ twice. What each pause hands out is a dict with a ``"pause"`` key, so the
 caller can tell the two pauses apart.
 """
 
+import dataclasses
 import logging
+import sqlite3
 
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from tutor.db import (
+    get_flag,
     get_passage,
     get_question,
     mark_question_used,
@@ -70,7 +82,8 @@ from tutor.db import (
     save_skip,
     skipped_passage_ids,
 )
-from tutor.grading import grade_answer
+from tutor.feedback import FLAG_REASONS, correct_grade, flag_question, grade_choices
+from tutor.grading import GradedAnswer, grade_answer
 from tutor.graph.agent import ask_the_book, build_agent_graph, shown_answer
 from tutor.graph.state import Context, State
 from tutor.llm import UnusableAnswer
@@ -235,33 +248,40 @@ def grade(state: State, runtime: Runtime[Context]) -> dict:
     return {"result": result}
 
 
-def show(state: State, runtime: Runtime[Context]) -> dict:
-    """Pack what the turn shows: the grade (or "no support found") and the passage.
+def pack_shown(
+    conn: sqlite3.Connection, passage_id: int, question_id: int, result: GradedAnswer
+) -> dict:
+    """Pack what a graded turn shows into one plain dict: the grade, your feedback, the passage.
 
-    It prints nothing (see "Nothing is printed" above). It copies the parts
-    the screen needs, from two places, into one plain dict: the grade from
-    the state (``result``), and the passage from the database (the state only
-    holds its id). Everything in it is already in the form it's shown in, so
-    the caller never looks anything up or formats a page number.
+    ``show`` calls it after a grade, and ``save_feedback`` calls it again
+    after you give your grade or flag the question, so the screen always
+    reflects what's saved. Everything in it is already in the form it's
+    shown in, so the caller never looks anything up or formats a page number.
 
     Args:
-        state: Needs ``passage_id`` and ``result``.
-        runtime: Gives the database connection.
+        conn: An open connection.
+        passage_id: The turn's passage (the state only holds its id).
+        question_id: The turn's question, to read its flag.
+        result: The turn's ``GradedAnswer``.
 
     Returns:
-        ``{"shown": ...}``, one of two kinds, both with the passage:
+        One of two kinds, both with the passage and your feedback:
 
-        - ``"kind": "graded"``: ``verdict``, ``reused``, and the lists
-          ``missing``, ``wrong``, ``extras`` and ``quotes`` (what the grade
-          rests on).
+        - ``"kind": "graded"``: ``verdict`` (the tutor's), ``reused``, and the
+          lists ``missing``, ``wrong``, ``extras`` and ``quotes`` (what the
+          grade rests on).
         - ``"kind": "no_support"``: ``message``, PLAN.md's "I couldn't find
-          support for this grade", shown instead of the grade.
+          support for this grade", shown instead of the tutor's grade.
+
+        Both also carry (M3 concept "Capturing your feedback"):
+        ``your_verdict`` (yours, or ``None``), ``grade_choices`` (what the
+        grade picker offers), and ``flag`` (``{"reason": <label>, "note":
+        ...}`` or ``None``).
 
         ``"passage"`` is ``{"section": "1.3.1.2 Classification", "pages":
         "23–24", "text": ...}``.
     """
-    passage = get_passage(runtime.context.conn, state["passage_id"])
-    result = state["result"]
+    passage = get_passage(conn, passage_id)
     # The printed page numbers, e.g. "23", or "23–24" when the passage runs
     # onto the next page.
     pages = passage["page_label"]
@@ -272,29 +292,58 @@ def show(state: State, runtime: Runtime[Context]) -> dict:
         "pages": pages,
         "text": passage["text"],
     }
+    flag = get_flag(conn, question_id)
+    # The tutor's verdict counts only if its quotes checked out.
+    tutor_verdict = result.grade.verdict if result.supported else None
+    feedback = {
+        "your_verdict": result.your_verdict,
+        "grade_choices": grade_choices(tutor_verdict, result.your_verdict),
+        # The label, not the saved id: it's ready to show as it is.
+        "flag": None
+        if flag is None
+        else {"reason": FLAG_REASONS[flag["reason"]], "note": flag["note"]},
+    }
     if not result.supported:
         # The grade's quotes weren't all found in the passage (or it had none),
         # so the grade can't be trusted and isn't shown (PLAN.md › Quotes
-        # checked in code). The passage still is.
-        shown = {
+        # checked in code). The passage still is, and so is your own grade.
+        return {
             "kind": "no_support",
             "message": "I couldn't find support for this grade.",
+            **feedback,
             "passage": shown_passage,
         }
-    else:
-        grade = result.grade
-        # list(...) copies each list, so the dict holds plain lists of its own.
-        shown = {
-            "kind": "graded",
-            "verdict": grade.verdict,
-            "reused": result.reused,
-            "missing": list(grade.missing),
-            "wrong": list(grade.wrong),
-            "extras": list(grade.extras),
-            "quotes": list(grade.quotes),
-            "passage": shown_passage,
-        }
-    return {"shown": shown}
+    grade = result.grade
+    # list(...) copies each list, so the dict holds plain lists of its own.
+    # "**feedback" copies the feedback dict's three keys into this one.
+    return {
+        "kind": "graded",
+        "verdict": grade.verdict,
+        "reused": result.reused,
+        "missing": list(grade.missing),
+        "wrong": list(grade.wrong),
+        "extras": list(grade.extras),
+        "quotes": list(grade.quotes),
+        **feedback,
+        "passage": shown_passage,
+    }
+
+
+def show(state: State, runtime: Runtime[Context]) -> dict:
+    """Pack what the turn shows: the grade (or "no support found"), your feedback and the passage.
+
+    It prints nothing (see "Nothing is printed" above); ``pack_shown()`` does
+    the packing.
+
+    Args:
+        state: Needs ``passage_id``, ``question_id`` and ``result``.
+        runtime: Gives the database connection.
+
+    Returns:
+        ``{"shown": ...}``: what ``pack_shown()`` packed.
+    """
+    conn = runtime.context.conn
+    return {"shown": pack_shown(conn, state["passage_id"], state["question_id"], state["result"])}
 
 
 def not_covered(state: State, runtime: Runtime[Context]) -> dict:
@@ -372,6 +421,47 @@ def ask_book(state: State, runtime: Runtime[Context]) -> dict:
     return {"book_answer": shown_answer(runtime.context.conn, final)}
 
 
+def save_feedback(state: State, runtime: Runtime[Context]) -> dict:
+    """Save your feedback on the turn: your grade on its attempt, or a flag on its question.
+
+    M3 concept "Capturing your feedback". It runs between two visits to the
+    pause after a turn, like ``ask_book``, so you see the result on the
+    same screen and can still ask the book, flag, or move on.
+
+    Args:
+        state: Needs ``feedback``, ``shown``, ``passage_id``, ``question_id``
+            and ``result``.
+        runtime: Gives the database connection.
+
+    Returns:
+        ``{"result": ..., "shown": ..., "feedback": None}``: ``result`` with
+        your verdict in it (unchanged by a flag), ``shown`` packed again so
+        the screen shows what was saved, and ``feedback`` cleared, so the
+        next pause doesn't save it twice.
+
+    Raises:
+        ValueError: If the turn had no grade (a topic the material doesn't
+            cover). ``result`` and ``question_id`` would then still be the
+            previous turn's, so saving would mark the wrong attempt. The page
+            and the terminal only offer feedback after a grade.
+    """
+    conn = runtime.context.conn
+    feedback = state["feedback"]
+    if state["shown"]["kind"] not in ("graded", "no_support"):
+        raise ValueError("There's no grade on this turn to give feedback on.")
+    result = state["result"]
+    if "grade" in feedback:
+        your_verdict = correct_grade(conn, result.attempt_id, feedback["grade"])
+        # A GradedAnswer is frozen (it can't be changed in place), so
+        # dataclasses.replace() makes a copy with one field changed.
+        result = dataclasses.replace(result, your_verdict=your_verdict)
+    if "flag" in feedback:
+        flag = feedback["flag"]
+        flag_question(conn, state["question_id"], flag["reason"], flag.get("note"))
+    shown = pack_shown(conn, state["passage_id"], state["question_id"], result)
+    return {"result": result, "shown": shown, "feedback": None}
+
+
 def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     """Pause 2: hand out what the turn shows, then take a topic, "You choose", a question, or stop.
 
@@ -380,8 +470,9 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     topic typed again moves on to its next-best passage). During this pause
     you can also ask the book a question (M2): the reply then carries
     ``"ask"``, the routing function sends it to ``ask_book``, and this pause
-    comes round again with the answer. In M3, "Grade is wrong" and "Flag"
-    happen here too.
+    comes round again with the answer. "Grade is wrong" and "Flag" (M3) work
+    the same way: the reply carries ``"grade"`` or ``"flag"``, and
+    ``save_feedback`` saves it before this pause comes round again.
 
     Both paths into this node write ``shown`` first (``show`` after a grade,
     ``not_covered`` otherwise), so the note always describes this turn.
@@ -392,9 +483,9 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
         runtime: Unused; every node takes it.
 
     Returns:
-        ``{"stop": ..., "topic": ..., "book_question": ..., "book_answer": None}``:
-        the first three from the caller's reply; ``book_answer`` is cleared
-        once it has been handed out.
+        ``{"stop": ..., "topic": ..., "book_question": ..., "feedback": ...,
+        "book_answer": None}``: the first four from the caller's reply;
+        ``book_answer`` is cleared once it has been handed out.
     """
     # pause 2.
     # 1. Call interrupt() with {"pause": "next", "shown": <what to show>,
@@ -405,15 +496,19 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     #    On resume, it returns the caller's reply: a dict like
     #    {"stop": False, "topic": "gradient descent"}. "topic": None means
     #    "You choose"; "stop": True means end the session; an "ask" key holds
-    #    a question for Ask the book.
+    #    a question for Ask the book; a "grade" or "flag" key holds feedback.
     reply = interrupt(
         {"pause": "next", "shown": state["shown"], "book_answer": state.get("book_answer")}
     )
-    # 2. Return the reply's "stop", "topic" and "ask" (as book_question), so
-    #    the routing function can choose, and clear book_answer: it's been shown.
+    # 2. Return the reply's "stop", "topic", "ask" (as book_question) and
+    #    feedback, so the routing function can choose, and clear book_answer:
+    #    it's been shown. The feedback dict keeps only the "grade" and "flag"
+    #    keys the reply has; an empty one becomes None ("no feedback").
+    feedback = {key: reply[key] for key in ("grade", "flag") if key in reply}
     return {
         "stop": reply["stop"],
         "topic": reply["topic"],
         "book_question": reply.get("ask"),
+        "feedback": feedback or None,
         "book_answer": None,
     }

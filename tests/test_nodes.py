@@ -38,6 +38,7 @@ from tutor.graph.nodes import (
     not_covered,
     pick_passage,
     pick_question,
+    save_feedback,
     show,
     skip_passage,
 )
@@ -272,7 +273,8 @@ def test_show_packs_the_grade_and_the_passage_with_its_pages(
     """A supported grade: the verdict, every list, and the passage with its page range."""
     _conn, runtime, ids = setup()
     result = GradedAnswer(attempt_id=1, grade=GRADE, supported=True, reused=False)
-    assert show({"passage_id": ids[1], "result": result}, runtime) == {
+    state = {"passage_id": ids[1], "question_id": 1, "result": result}
+    assert show(state, runtime) == {
         "shown": {
             "kind": "graded",
             "verdict": "partly correct",
@@ -281,6 +283,10 @@ def test_show_packs_the_grade_and_the_passage_with_its_pages(
             "wrong": [],
             "extras": ["softmax turns scores into probabilities"],
             "quotes": ["much easier"],
+            # No feedback yet: the picker offers the two other verdicts.
+            "your_verdict": None,
+            "grade_choices": ["correct", "incorrect"],
+            "flag": None,
             "passage": {
                 "section": "1.3.1.2 Classification",
                 "pages": "10–11",
@@ -296,10 +302,14 @@ def test_show_an_unsupported_grade_packs_the_message_instead() -> None:
     """An unsupported grade isn't packed; PLAN.md's message is, and the passage still is."""
     _conn, runtime, ids = setup()
     result = GradedAnswer(attempt_id=1, grade=GRADE, supported=False, reused=False)
-    shown = show({"passage_id": ids[0], "result": result}, runtime)["shown"]
+    shown = show({"passage_id": ids[0], "question_id": 1, "result": result}, runtime)["shown"]
     assert shown == {
         "kind": "no_support",
         "message": "I couldn't find support for this grade.",
+        # No tutor grade is in force, so you can give any of the three.
+        "your_verdict": None,
+        "grade_choices": ["correct", "partly correct", "incorrect"],
+        "flag": None,
         # A passage on one page shows that one page number.
         "passage": {"section": "1.3.1.2 Classification", "pages": "9", "text": "First passage …"},
     }
@@ -337,3 +347,64 @@ def test_skip_passage_saves_the_skip(caplog: pytest.LogCaptureFixture) -> None:
     row = conn.execute("SELECT passage_id, reason FROM skipped_passages").fetchone()
     assert tuple(row) == (ids[0], "no question passed its quote check in 2 tries")
     assert f"Skipping passage {ids[0]}" in caplog.text
+
+
+# --- Your feedback (M3 concept "Capturing your feedback") ------------------------------
+
+
+def graded_turn() -> tuple[sqlite3.Connection, Runtime[Context], dict]:
+    """Make a database with one graded turn, and the state as the pause after it holds it.
+
+    Returns:
+        The connection, the Runtime, and the state: the passage, the
+        question, the ``GradedAnswer`` (the tutor said "partly correct") and
+        the ``shown`` that ``show`` packed.
+    """
+    conn, runtime, ids = setup()
+    save_questions(conn, ids[1], [a_question("Why?")], "v")
+    question_id = conn.execute("SELECT id FROM questions").fetchone()["id"]
+    attempt_id = save_attempt(conn, question_id, SESSION, "a", "a", GRADE, True, "v", "m", "s")
+    result = GradedAnswer(attempt_id, GRADE, supported=True, reused=False)
+    state = {"passage_id": ids[1], "question_id": question_id, "result": result}
+    state["shown"] = show(state, runtime)["shown"]
+    return conn, runtime, state
+
+
+def test_save_feedback_saves_your_grade_and_shows_it() -> None:
+    """Grade is wrong → correct: the mark is saved, and result and shown carry your grade."""
+    conn, runtime, state = graded_turn()
+
+    update = save_feedback({**state, "feedback": {"grade": "correct"}}, runtime)
+
+    mark = conn.execute("SELECT agrees, your_verdict FROM marks").fetchone()
+    assert (mark["agrees"], mark["your_verdict"]) == (0, "correct")
+    assert update["result"].your_verdict == "correct"
+    assert update["result"].final_verdict == "correct"
+    assert update["shown"]["your_verdict"] == "correct"
+    # The tutor's verdict stays on screen, and is back in the picker.
+    assert update["shown"]["verdict"] == "partly correct"
+    assert update["shown"]["grade_choices"] == ["partly correct", "incorrect"]
+    # Cleared, so the next pause doesn't save it twice.
+    assert update["feedback"] is None
+
+
+def test_save_feedback_flags_the_question_and_shows_the_reason() -> None:
+    """Flag → ambiguous with a note: saved on the question, shown by its label; grade unchanged."""
+    conn, runtime, state = graded_turn()
+    feedback = {"flag": {"reason": "ambiguous", "note": "two readings"}}
+
+    update = save_feedback({**state, "feedback": feedback}, runtime)
+
+    row = conn.execute("SELECT question_id, reason, note FROM flags").fetchone()
+    assert tuple(row) == (state["question_id"], "ambiguous", "two readings")
+    assert update["shown"]["flag"] == {"reason": "Ambiguous", "note": "two readings"}
+    assert update["result"] == state["result"]
+
+
+def test_save_feedback_refuses_a_turn_with_no_grade() -> None:
+    """After "doesn't cover this", result is the last turn's: saving would mark the wrong one."""
+    _conn, runtime, state = graded_turn()
+    shown = {"kind": "not_covered", "message": "…"}
+
+    with pytest.raises(ValueError, match="no grade"):
+        save_feedback({**state, "shown": shown, "feedback": {"grade": "correct"}}, runtime)

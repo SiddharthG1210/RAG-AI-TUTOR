@@ -173,16 +173,19 @@ def test_route_after_pick_question(
 
 
 @pytest.mark.parametrize(
-    ("stop", "book_question", "expected"),
+    ("stop", "book_question", "feedback", "expected"),
     [
-        (True, None, END),
-        (False, None, "pick_passage"),
-        (False, "What is tagging?", "ask_the_book"),
+        (True, None, None, END),
+        (False, None, None, "pick_passage"),
+        (False, "What is tagging?", None, "ask_the_book"),
+        (False, None, {"grade": "correct"}, "save_feedback"),
     ],
 )
-def test_route_after_wait_for_next(stop: bool, book_question: str | None, expected: str) -> None:
-    """Stop → the end; a question for the book → Ask the book; anything else → the next turn."""
-    state = {"stop": stop, "book_question": book_question}
+def test_route_after_wait_for_next(
+    stop: bool, book_question: str | None, feedback: dict | None, expected: str
+) -> None:
+    """Stop → the end; a book question → Ask the book; feedback → save it; else the next turn."""
+    state = {"stop": stop, "book_question": book_question, "feedback": feedback}
     assert route_after_wait_for_next(state) == expected
 
 
@@ -203,6 +206,7 @@ def test_every_name_a_route_returns_is_a_node() -> None:
         route_after_wait_for_next({"stop": True}),
         route_after_wait_for_next({"stop": False}),
         route_after_wait_for_next({"stop": False, "book_question": "What is tagging?"}),
+        route_after_wait_for_next({"stop": False, "feedback": {"grade": "correct"}}),
     }
     assert returned <= node_names
 
@@ -429,3 +433,29 @@ def test_an_unusable_reply_costs_the_question_not_the_session(
 
     assert notes[2]["book_answer"]["kind"] == "failed"
     assert final["stop"] is True
+
+
+# --- Your feedback during the pause (M3) ---------------------------------------------
+
+
+def test_your_grade_and_a_flag_are_saved_and_the_same_pause_comes_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a grade: your grade → pause again with it; a flag → pause again with it; stop."""
+    conn = passages()
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, [])
+    your_grade = {"stop": False, "topic": None, "grade": "incorrect"}
+    a_flag = {"stop": False, "topic": None, "flag": {"reason": "ambiguous", "note": None}}
+
+    final = run(conn, None, ["it is easier", your_grade, a_flag, STOP], notes)
+
+    assert [note["pause"] for note in notes] == ["answer", "next", "next", "next"]
+    # The fake grader said "correct"; your grade is saved and shown next to it.
+    assert notes[2]["shown"]["verdict"] == "correct"
+    assert notes[2]["shown"]["your_verdict"] == "incorrect"
+    assert notes[3]["shown"]["flag"] == {"reason": "Ambiguous", "note": None}
+    # The flag didn't undo your grade, and the state holds your final grade.
+    assert notes[3]["shown"]["your_verdict"] == "incorrect"
+    assert final["result"].final_verdict == "incorrect"
+    assert conn.execute("SELECT your_verdict FROM marks").fetchone()[0] == "incorrect"

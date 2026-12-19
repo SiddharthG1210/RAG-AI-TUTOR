@@ -20,8 +20,15 @@ from typing import Any
 import pytest
 
 from tutor import grading
-from tutor.db import connect, list_passages, list_questions, save_chapter, save_questions
-from tutor.grading import Grade, grade_answer, tidy_answer
+from tutor.db import (
+    connect,
+    list_passages,
+    list_questions,
+    save_chapter,
+    save_mark,
+    save_questions,
+)
+from tutor.grading import Grade, GradedAnswer, grade_answer, tidy_answer
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import Prompt
 
@@ -277,3 +284,81 @@ def test_an_empty_answer_fails_before_any_llm_call(
     with pytest.raises(ValueError, match="empty"):
         grade_answer(conn, the_question(conn), "   \n ")
     assert fake.calls == []
+
+
+# --- Your grade wins (M3 concept "Capturing your feedback") ----------------------------
+
+
+def test_your_grade_is_what_the_same_answer_gets_next_time(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3's "Done when": correcting a grade changes what the same answer gets next time."""
+    fake = use(monkeypatch, SUPPORTED)
+    question = the_question(conn)
+    first = grade_answer(conn, question, ANSWER)
+    save_mark(conn, first.attempt_id, "correct")
+
+    again = grade_answer(conn, question, ANSWER.upper())
+
+    assert len(fake.calls) == 1
+    assert (again.attempt_id, again.reused, again.your_verdict) == (
+        first.attempt_id,
+        True,
+        "correct",
+    )
+    # The tutor's grade comes back too, to show next to yours.
+    assert again.grade.verdict == "partly correct"
+    assert again.final_verdict == "correct"
+
+
+def test_your_grade_outlives_a_new_prompt_version(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt edit grades the tutor's answers afresh, but your grade still wins."""
+    question = the_question(conn)
+    use(monkeypatch, SUPPORTED)
+    first = grade_answer(conn, question, ANSWER)
+    save_mark(conn, first.attempt_id, "incorrect")
+
+    fake = use(monkeypatch, SUPPORTED, Prompt(text="You grade answers.", version="new000000000"))
+    again = grade_answer(conn, question, ANSWER)
+
+    assert fake.calls == []
+    assert again.your_verdict == "incorrect"
+
+
+def test_your_grade_makes_an_unsupported_attempt_reusable(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Your grade after "no support": the same answer gets it, with no new call."""
+    fake = use(monkeypatch, MADE_UP)
+    question = the_question(conn)
+    first = grade_answer(conn, question, ANSWER)
+    save_mark(conn, first.attempt_id, "partly correct")
+
+    again = grade_answer(conn, question, ANSWER)
+
+    assert len(fake.calls) == 1
+    assert (again.supported, again.your_verdict) == (False, "partly correct")
+    assert again.final_verdict == "partly correct"
+
+
+def test_taking_your_grade_back_brings_the_tutors_back(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agreeing mark: the tutor's supported grade is reused, with no verdict of yours."""
+    fake = use(monkeypatch, SUPPORTED)
+    question = the_question(conn)
+    first = grade_answer(conn, question, ANSWER)
+    save_mark(conn, first.attempt_id, None)
+
+    again = grade_answer(conn, question, ANSWER)
+
+    assert len(fake.calls) == 1
+    assert (again.reused, again.your_verdict, again.final_verdict) == (True, None, "partly correct")
+
+
+def test_an_unsupported_grade_with_no_grade_of_yours_has_no_final_verdict() -> None:
+    """Nothing counts: the tutor's grade wasn't supported and you gave none."""
+    result = GradedAnswer(attempt_id=1, grade=SUPPORTED, supported=False, reused=False)
+    assert result.final_verdict is None

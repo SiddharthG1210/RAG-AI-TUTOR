@@ -20,6 +20,7 @@ from tutor.api.ui import (
     Screen,
     book_answer_markdown,
     on_ask,
+    on_feedback,
     on_stop,
     on_study,
     on_submit,
@@ -43,6 +44,9 @@ GRADED = {
     "wrong": [],
     "extras": [],
     "quotes": ["It is much easier"],
+    "your_verdict": None,
+    "grade_choices": ["correct", "incorrect"],
+    "flag": None,
     "passage": {"section": "1.3.1.2 Classification", "pages": "10–11", "text": "It is much …"},
 }
 """A ``shown`` dict as the ``show`` node packs it."""
@@ -139,6 +143,9 @@ def test_screen_after_a_grade_keeps_the_question_and_adds_the_grade_and_passage(
     assert screen.passage_label == "The passage: 1.3.1.2 Classification, page 10–11"
     assert screen.passage == "It is much …"
     assert screen.choosing is True
+    # The feedback section, with the picker's choices.
+    assert screen.grade_choices == ("correct", "incorrect")
+    assert screen.grade_label == "Grade is wrong? Your grade"
 
 
 def test_screen_after_a_topic_not_covered_shows_only_the_message_and_the_choice() -> None:
@@ -237,3 +244,61 @@ def test_ask_resumes_the_session_and_shows_the_books_answer(
     assert answered.question == "Why?"
     assert answered.result == graded.result
     assert answered.book_answer == book_answer_markdown(BOOK_ANSWER)
+
+
+# --- Your feedback (M3 concept "Capturing your feedback") ------------------------------
+
+
+def test_result_markdown_adds_your_grade_and_the_flag_under_the_verdict() -> None:
+    """The tutor's verdict stays first; your grade and the flag follow it, before the lists."""
+    shown = {
+        **GRADED,
+        "your_verdict": "correct",
+        "flag": {"reason": "Ambiguous", "note": "two readings"},
+    }
+    assert result_markdown(shown).startswith(
+        "**Verdict: partly correct**\n"
+        "\n**Your grade: correct** (it counts instead of the tutor's)\n"
+        "\n*Flagged: Ambiguous: two readings. It won't be asked again.*\n"
+        "\nMissing:"
+    )
+
+
+def test_no_support_shows_your_grade_after_the_message_and_offers_all_three() -> None:
+    """Give your grade: all three choices, and your grade under the message once given."""
+    shown = {
+        "kind": "no_support",
+        "message": "I couldn't find support for this grade.",
+        "your_verdict": "incorrect",
+        "grade_choices": ["correct", "partly correct"],
+        "flag": None,
+        "passage": GRADED["passage"],
+    }
+    screen = screen_after("s1", {"pause": "next", "shown": shown}, "Why?", "my answer")
+    assert screen.result == (
+        "I couldn't find support for this grade.\n"
+        "\n**Your grade: incorrect** (it counts instead of the tutor's)"
+    )
+    assert screen.grade_label == "Give your grade"
+
+
+@pytest.mark.usefixtures("fake_grading")
+def test_save_my_grade_then_flag_click_by_click(tmp_path: Path) -> None:
+    """You choose → Submit → Save my grade → Flag: the same turn's screen each time, updated."""
+    graph, path = build_graph(), make_db(tmp_path)
+    asking = on_study(graph, path, None, None)
+    graded = on_submit(graph, path, asking.session_id, "Why?", "it is easier")
+    # The fake grader said "correct", so the picker offers the other two.
+    assert graded.grade_choices == ("partly correct", "incorrect")
+
+    regraded = on_feedback(
+        graph, path, graded.session_id, "Why?", "it is easier", {"grade": "partly correct"}
+    )
+    assert regraded.question == "Why?"
+    assert "**Your grade: partly correct**" in regraded.result
+    assert regraded.grade_choices == ("correct", "incorrect")
+
+    flag = {"flag": {"reason": "messy_text", "note": ""}}
+    flagged = on_feedback(graph, path, graded.session_id, "Why?", "it is easier", flag)
+    assert "*Flagged: Messy formula or code. It won't be asked again.*" in flagged.result
+    assert "**Your grade: partly correct**" in flagged.result
