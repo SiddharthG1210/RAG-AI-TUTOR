@@ -7,7 +7,7 @@
   "footer": "Drawn from PLAN.md as of 19 December 2026. Study material: Dive into Deep Learning by Zhang, Lipton, Li and Smola, CC BY-SA 4.0.",
   "unit": "concepts",
   "asOfTitle": "Show the tutor as of",
-  "start": "m3-1",
+  "start": "m3-2",
   "milestones": [
     {"n": 0, "short": "Setup", "title": "Setup", "ver": "", "items": [
       {"id": "m0-1", "name": "Tooling: uv, ruff and pytest", "who": null, "youLabel": "you did", "claudeLabel": "Claude did", "why": "One command builds the same environment on your laptop and on CI.", "you": "Ran `uv sync`, `uv run pytest` and the ruff checks.", "claude": "`pyproject.toml`, `.python-version` and the smoke test.", "files": ["pyproject", "uvlock", "pyver", "tests"], "tools": ["uv", "ruff", "pytest"]},
@@ -160,6 +160,7 @@
     {"id": "s-ingest", "name": "ingest.py", "f": "scripts", "ms": 1, "tools": ["pymupdf", "sqlite", "bge"], "what": "The command that loads a chapter: read it, cut it into passages, save them, embed them."},
     {"id": "s-check", "name": "check_retrieval.py", "f": "scripts", "ms": 1, "tools": ["bge", "numpy"], "what": "10 test queries plus off-topic ones, to tune the cut-off."},
     {"id": "s-checkq", "name": "check_questions.py", "f": "scripts", "ms": 1, "tools": ["groq", "sqlite"], "what": "Writes questions for 10 passages on a copy of the database: the quote-check pass rate, and a made-up quote and one-word changes rejected."},
+    {"id": "s-listskip", "name": "list_skipped.py", "f": "scripts", "ms": 3, "tools": ["sqlite"], "what": "Lists the skipped passages in book order: section, pages, reason and date, then the text, where messy code or math usually shows. Only reads; no LLM calls."},
     {"id": "s-regrade", "name": "regrade.py", "f": "scripts", "ms": 1, "tools": ["groq"], "what": "Re-grades the regression set after any change to `grader.md` and lists every grade that changed."},
     {"id": "s-study", "name": "study.py", "f": "scripts", "ms": 1, "tools": ["langgraph", "groq", "sqlite"], "what": "Study in the terminal, on the real database: starts a session, then resumes the graph at every pause with what you type, until you stop."},
     {"id": "s-ask", "name": "ask.py", "f": "scripts", "ms": 2, "tools": ["langgraph", "groq", "sqlite"], "what": "Ask the book one question in the terminal: runs the agent loop and prints each search, what it found, and the cited answer (or which citation failed)."},
