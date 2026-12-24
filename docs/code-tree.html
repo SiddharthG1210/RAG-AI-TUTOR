@@ -115,7 +115,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
 
 <div class="wrap">
   <header>
-    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/marks-flags, 19 December 2026 (M3 concept “Capturing your feedback”)</p>
+    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/list-skipped-passages, 24 December 2026 (listing the skipped passages)</p>
     <h1>Study Tutor <span class="mark">Code Tree</span></h1>
     <p class="lede">Every file and every function, in plain words. Start with the chains to see which functions call which, then look anything up in the tree.</p>
     <div class="tools">
@@ -144,7 +144,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
     <p class="nomatch" id="nomatch" hidden>Nothing matches that word.</p>
   </section>
 
-  <footer>Drawn from the code on <code>feat/marks-flags</code>, 19 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
+  <footer>Drawn from the code on <code>feat/list-skipped-passages</code>, 24 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
 </div>
 
 <script>
@@ -315,6 +315,7 @@ const TREE = [
         { kind: "fn", sig: "save_skip(conn, passage_id, reason)", say: "Skips a passage for good, with the reason, so it’s never picked again." },
         { kind: "fn", sig: "passages_asked_in_session(conn, session_id)", say: "Gives back the ids of the passages you answered a question about in one study session." },
         { kind: "fn", sig: "skipped_passage_ids(conn)", say: "Gives back the ids of every skipped passage." },
+        { kind: "fn", sig: "list_skipped_passages(conn)", say: "Gives back every skipped passage in book order, with its section, pages, reason, when it was skipped, and its text." },
         { kind: "fn", sig: "save_questions(conn, passage_id, questions, prompt_version)", say: "Adds checked questions to a passage’s pool, with the version of the prompt that wrote them." },
         { kind: "fn", sig: "list_questions(conn, passage_id)", say: "Gives back every question ever written for a passage, used or not." },
         { kind: "fn", sig: "get_question(conn, question_id)", say: "Gives back one question, by its id." },
@@ -548,6 +549,12 @@ const TREE = [
         { kind: "fn", sig: "spread(passages, count)", say: "Picks passages spread evenly across the chapter, the same ones every run." },
         { kind: "fn", sig: "change_one_word(quote)", say: "Makes a real quote say something else by changing one word." },
         { kind: "fn", sig: "parse_args()", say: "Reads the command-line options, like --model." }
+      ]},
+      { name: "list_skipped.py", what: "Lists the skipped passages with their text, to see what went wrong with each one. Only reads; no LLM calls.", items: [
+        { kind: "fn", sig: "main()", say: "Prints every skipped passage, or one line saying none is skipped." },
+        { kind: "fn", sig: "print_skipped(passage)", say: "Prints one skipped passage: its section and pages, the reason and date, then its text." },
+        { kind: "fn", sig: "pages(passage)", say: "Writes a passage’s pages as text, e.g. “pages 9–10”." },
+        { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
       ]},
       { name: "regrade.py", what: "Re-grades the five test answers on a copy of the database, and checks that a repeated answer is reused.", items: [
         { kind: "shape", sig: "RegressionAnswer", say: "One test answer and the grade it should get." },
