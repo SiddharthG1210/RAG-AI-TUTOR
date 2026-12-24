@@ -444,6 +444,38 @@ def skipped_passage_ids(conn: sqlite3.Connection) -> set[int]:
     return {row["passage_id"] for row in conn.execute("SELECT passage_id FROM skipped_passages")}
 
 
+def list_skipped_passages(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Return every skipped passage with its section, pages, reason and text, in book order.
+
+    ``scripts/list_skipped.py`` prints these, so you can see what went wrong
+    with each skipped passage (PLAN.md › Quotes checked in code: the skipped
+    passages can be listed). The cause usually shows in the text itself: code
+    or math that the PDF step turned into messy text, which the LLM can't
+    quote back exactly.
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        One row per skipped passage: the same columns as ``list_passages()``
+        gives (the passage's own columns, plus ``number`` and ``title`` from
+        its topic), plus ``reason`` and ``skipped_at`` from the skip. An empty
+        list if no passage is skipped.
+    """
+    # Two JOINs chain the three tables: each skip points at its passage, and
+    # each passage at its topic. Starting FROM skipped_passages keeps only the
+    # passages that were skipped (a plain JOIN drops rows with no match).
+    # The ORDER BY is list_passages()' book order, not the order of the skips.
+    return conn.execute(
+        "SELECT passages.*, topics.number, topics.title, "
+        "skipped_passages.reason, skipped_passages.skipped_at "
+        "FROM skipped_passages "
+        "JOIN passages ON passages.id = skipped_passages.passage_id "
+        "JOIN topics ON topics.id = passages.topic_id "
+        "ORDER BY topics.id, passages.position"
+    ).fetchall()
+
+
 def save_questions(
     conn: sqlite3.Connection, passage_id: int, questions: list["Question"], prompt_version: str
 ) -> None:

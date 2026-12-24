@@ -23,6 +23,7 @@ from tutor.db import (
     get_question,
     list_passages,
     list_questions,
+    list_skipped_passages,
     list_topics,
     log_llm_call,
     mark_question_used,
@@ -193,6 +194,40 @@ def test_skipping_a_passage_twice_fails_loudly() -> None:
     save_skip(conn, first, "no question passed")
     with pytest.raises(sqlite3.IntegrityError):
         save_skip(conn, first, "no question passed")
+
+
+def test_skipped_passages_are_listed_in_book_order_with_section_pages_reason_and_text() -> None:
+    """Skip passage 3, then passage 1: the list gives 1 then 3, each with what the script prints."""
+    conn = connect(":memory:")
+    first, second, third = three_passages(conn)
+    # Skipped out of book order, so the list's order comes from the book, not the skips.
+    save_skip(conn, third, "no question passed its quote check in 2 tries")
+    save_skip(conn, first, "no question passed its quote check in 2 tries")
+
+    rows = list_skipped_passages(conn)
+    assert [row["id"] for row in rows] == [first, third]
+    # The unskipped passage in the middle isn't listed.
+    assert second not in {row["id"] for row in rows}
+    row = rows[0]
+    assert (row["number"], row["title"], row["page_label"], row["end_page_label"]) == (
+        "1.3.1.2",
+        "Classification",
+        "9",
+        "9",
+    )
+    assert (row["reason"], row["text"]) == (
+        "no question passed its quote check in 2 tries",
+        "First …",
+    )
+    # SQLite's CURRENT_TIMESTAMP filled in when it was skipped, e.g. '2026-12-24 10:31:07'.
+    assert row["skipped_at"]
+
+
+def test_no_skipped_passage_gives_an_empty_list() -> None:
+    """With nothing skipped, the list is empty, so the script can say so in a plain line."""
+    conn = connect(":memory:")
+    three_passages(conn)
+    assert list_skipped_passages(conn) == []
 
 
 def test_the_next_unused_question_is_the_oldest_one_not_yet_asked() -> None:
