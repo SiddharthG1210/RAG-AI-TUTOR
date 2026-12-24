@@ -115,7 +115,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
 
 <div class="wrap">
   <header>
-    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/list-skipped-passages, 24 December 2026 (listing the skipped passages)</p>
+    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/grading-report, 24 December 2026 (measuring the grader)</p>
     <h1>Study Tutor <span class="mark">Code Tree</span></h1>
     <p class="lede">Every file and every function, in plain words. Start with the chains to see which functions call which, then look anything up in the tree.</p>
     <div class="tools">
@@ -144,7 +144,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
     <p class="nomatch" id="nomatch" hidden>Nothing matches that word.</p>
   </section>
 
-  <footer>Drawn from the code on <code>feat/list-skipped-passages</code>, 24 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
+  <footer>Drawn from the code on <code>feat/grading-report</code>, 24 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
 </div>
 
 <script>
@@ -254,11 +254,11 @@ const CHAINS = [
       ["route_after_pick_question", "a question → ask_question; none after 1 write → pick_question again; none after 2 → skip_the_passage, then pick_passage"],
       ["ask", "PAUSE 1: interrupt() hands the question out to run_session; on resume it returns your answer; adds answer"],
       ["grade", "grade_answer(), then mark_question_used(); adds result"],
-      ["show", "pack_shown(): the verdict, what’s missing or wrong, the quotes, your grade and flag, the grade picker’s choices and the passage with its pages; adds shown"],
-      ["wait_for_next", "PAUSE 2: hands out shown (and book_answer, if you just asked the book), and asks “what next?”; on resume your reply sets topic, stop, book_question and feedback"],
+      ["show", "pack_shown(): the verdict, what’s missing or wrong, the quotes, your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its pages; adds shown"],
+      ["wait_for_next", "PAUSE 2: hands out shown (and book_answer, if you just asked the book), and asks “what next?”; on resume your reply sets topic, stop, book_question and feedback (on a sampled grade, only your answer to “Is this grade right?” is accepted)"],
       ["route_after_wait_for_next", "stop → END; a question for the book → ask_the_book; your grade or a flag → save_feedback; otherwise → pick_passage, for the next turn with the new topic"],
       ["ask_book", "runs the Ask the book chain on book_question → adds book_answer, then back to wait_for_next (PAUSE 2 again)"],
-      ["save_feedback", "your grade → correct_grade() saves it in marks; a flag → flag_question() saves it in flags; replaces result and shown (repacked by pack_shown()), then back to wait_for_next (PAUSE 2 again)"]
+      ["save_feedback", "your grade → correct_grade() saves it in marks (as sampled, while “Is this grade right?” is pending); a flag → flag_question() saves it in flags; replaces result and shown (repacked by pack_shown()), then back to wait_for_next (PAUSE 2 again)"]
     ]
   },
   {
@@ -276,6 +276,38 @@ const CHAINS = [
     ]
   },
   {
+    title: "Is this grade right? (the grading report’s sample)",
+    when: "On every 4th grade, at the pause after it: the page’s “Is this grade right?” section, or the question scripts/study.py asks first",
+    steps: [
+      ["pack_shown", "called by show after the grade; reads the attempt’s mark and asks is_sampled()"],
+      ["get_mark", "a sampled mark already on this attempt? → the question has been answered"],
+      ["is_sampled", "reused or unsupported → no; otherwise is its place among the supported attempts a multiple of 4? → shown’s ask_agreement"],
+      ["supported_attempt_number", "counts the supported attempts up to this one in the attempts table → 1, 2, 3, 4 …"],
+      ["screen_after", "ask_agreement → the Screen gets sample_choices, and everything else waits (read_sample() in scripts/study.py)"],
+      ["sample_choices", "the tutor’s verdict → three answers, its own labelled “Yes: … is right”"],
+      ["wait_for_next", "on resume: a reply without “grade” → ValueError, the session stays paused; your pick → feedback"],
+      ["save_feedback", "ask_agreement is True → correct_grade(…, sampled=True)"],
+      ["correct_grade", "the tutor’s own verdict → you agree (None); another → your verdict"],
+      ["save_mark", "→ the marks table with sampled = 1; it stays 1 if you change your mind later"],
+      ["pack_shown", "a sampled mark now → ask_agreement is False; the usual screen, back to PAUSE 2"]
+    ]
+  },
+  {
+    title: "The grading report",
+    when: "The page’s “Grading report” tab, or uv run python scripts/report.py",
+    steps: [
+      ["on_report", "opening the tab: a connection of its own → build_report(), then report_markdown() (scripts/report.py: build_report(), then print_report())"],
+      ["build_report", "starts here with the database"],
+      ["sampled_grade_pairs", "every sampled mark → (tutor’s verdict, your verdict); an agreeing one gets the tutor’s verdict twice"],
+      ["agreement", "from 10 pairs on: the share whose two halves match, e.g. 8 of 10 → 0.8"],
+      ["grade_table", "from 10 pairs on: the 3×3 count of the tutor’s verdict vs. yours"],
+      ["count_own_corrections", "grades you corrected outside the sample → one separate number"],
+      ["count_flags_by_reason", "flags per reason → labelled, every reason listed, zeros filled in"],
+      ["count_asked_questions", "questions marked used → what the share of flagged questions divides by"],
+      ["report_markdown", "the Report → the agreement, both tables and the flags, as Markdown (print_report() in the terminal)"]
+    ]
+  },
+  {
     title: "Studying in the browser",
     when: "uv run uvicorn tutor.api.main:create_app --factory, then open http://127.0.0.1:8000",
     steps: [
@@ -290,8 +322,9 @@ const CHAINS = [
       ["result_markdown", "shown → the verdict, what’s missing, wrong or extra, and the quotes, as Markdown"],
       ["on_ask", "Ask, greyed out while the book is searched: resume_session() with your question under “ask” → the same turn, plus the answer"],
       ["book_answer_markdown", "book_answer → your question, the answer and “From the book” with each section, page and quote, as Markdown"],
-      ["on_feedback", "Save my grade / Flag, in the “Your feedback” section: resume_session() with “grade” or “flag” → the same turn, with your grade or the flag under the verdict"],
-      ["on_stop", "Stop: resumes with stop, so the graph ends → the start screen"]
+      ["on_feedback", "Save my grade / Flag, in the “Your feedback” section, or Send my answer to “Is this grade right?”: resume_session() with “grade” or “flag” → the same turn, with your grade or the flag under the verdict"],
+      ["on_stop", "Stop: resumes with stop, so the graph ends → the start screen"],
+      ["on_report", "the “Grading report” tab, opened: the report built afresh from the database"]
     ]
   }
 ];
@@ -326,11 +359,16 @@ const TREE = [
         { kind: "fn", sig: "find_attempt(conn, question_id, tidied_answer, …)", say: "The same-answer check: finds an earlier supported attempt with exactly this answer, prompt version, model and settings." },
         { kind: "fn", sig: "save_ask(conn, *, session_id, question, outcome, …)", say: "Saves one Ask the book question: how it ended, the answer with its citations, the ids shown, the searches and both prompt versions." },
         { kind: "fn", sig: "get_attempt(conn, attempt_id)", say: "Gives back one graded answer, by its id." },
-        { kind: "fn", sig: "save_mark(conn, attempt_id, your_verdict)", say: "Saves your verdict on an attempt’s grade (or that you agree, with None), replacing any earlier mark." },
+        { kind: "fn", sig: "save_mark(conn, attempt_id, your_verdict, sampled)", say: "Saves your verdict on an attempt’s grade (or that you agree, with None), replacing any earlier mark; sampled marks your answer to “Is this grade right?”, and once set it stays." },
         { kind: "fn", sig: "find_marked_attempt(conn, question_id, tidied_answer)", say: "Your grade wins: finds an earlier attempt with exactly this answer that you gave your own grade, whatever prompt or model graded it." },
         { kind: "fn", sig: "get_mark(conn, attempt_id)", say: "Gives back the mark on one attempt, or nothing." },
         { kind: "fn", sig: "save_flag(conn, question_id, reason, note)", say: "Flags a question with a reason and a note, replacing any earlier flag." },
-        { kind: "fn", sig: "get_flag(conn, question_id)", say: "Gives back the flag on one question, or nothing." }
+        { kind: "fn", sig: "get_flag(conn, question_id)", say: "Gives back the flag on one question, or nothing." },
+        { kind: "fn", sig: "supported_attempt_number(conn, attempt_id)", say: "Where a supported attempt falls among all supported attempts, in the order they were saved: 1st, 2nd, 3rd and on." },
+        { kind: "fn", sig: "sampled_grade_pairs(conn)", say: "Gives back every sampled grade as a pair: the tutor’s verdict and yours (the tutor’s again when you agreed)." },
+        { kind: "fn", sig: "count_own_corrections(conn)", say: "Counts the grades you corrected yourself, outside the fixed sample." },
+        { kind: "fn", sig: "count_flags_by_reason(conn)", say: "Counts the flagged questions for each flag reason." },
+        { kind: "fn", sig: "count_asked_questions(conn)", say: "Counts the questions you’ve been asked: the ones marked used." }
       ]},
       { name: "llm.py", what: "The only door to the LLM: loads prompts, makes the call (with a fixed shape, or with tools), copes with limits, logs tokens.", items: [
         { kind: "shape", sig: "FreeLimitReached", say: "The error raised when Groq’s free limit is used up and waiting didn’t help." },
@@ -361,15 +399,25 @@ const TREE = [
       { name: "grading.py", what: "Grades a typed answer against its question’s passage, and reuses the grade for a repeated answer.", items: [
         { kind: "shape", sig: "Grade", say: "What the grader LLM must return, in this order: quotes, missing, wrong, extras, and the verdict last." },
         { kind: "shape", sig: "GradedAnswer", say: "What grading hands back: the grade, whether its quotes checked out, whether it was reused, and your own verdict if you gave one.", subs: [
-          { kind: "fn", sig: "final_verdict", say: "The verdict that counts: yours if you gave one, else the tutor’s if it’s supported, else none." }
+          [".final_verdict", "The verdict that counts: yours if you gave one, else the tutor’s if it’s supported, else none."]
         ]},
         { kind: "fn", sig: "tidy_answer(answer)", say: "Lowercases an answer and tidies its spaces, for the same-answer check." },
         { kind: "fn", sig: "grade_answer(conn, question, answer, session_id)", say: "Gives back your grade for a repeated answer you corrected, or reuses the tutor’s grade, or makes one LLM call, checks the grade’s quotes, and saves the attempt." }
       ]},
-      { name: "feedback.py", what: "Your feedback on a turn: your grade on its attempt, and a flag with one of 4 reasons on its question.", items: [
+      { name: "feedback.py", what: "Your feedback on a turn: your grade on its attempt, a flag with one of 4 reasons on its question, and “Is this grade right?” on every 4th grade.", items: [
         { kind: "fn", sig: "grade_choices(tutor_verdict, your_verdict)", say: "The verdicts the grade picker offers: every one except the grade now in force." },
-        { kind: "fn", sig: "correct_grade(conn, attempt_id, verdict)", say: "Checks your verdict and saves it as a mark; picking the tutor’s own verdict again means you agree." },
+        { kind: "fn", sig: "is_sampled(conn, result)", say: "Is this grade in the grading report’s fixed sample? Only fresh grades whose quotes checked out count, and every 4th of those is." },
+        { kind: "fn", sig: "sample_choices(tutor_verdict)", say: "The answers to “Is this grade right?”: one per verdict, the tutor’s own meaning yes." },
+        { kind: "fn", sig: "correct_grade(conn, attempt_id, verdict, sampled)", say: "Checks your verdict and saves it as a mark (sampled, when it answers “Is this grade right?”); picking the tutor’s own verdict means you agree." },
         { kind: "fn", sig: "flag_question(conn, question_id, reason, note)", say: "Checks the reason is one of the 4, trims the note, and saves the flag, so the question is never asked again." }
+      ]},
+      { name: "report.py", what: "The grading report: how often the tutor grades the way you would, from the fixed sample, and what you flagged.", items: [
+        { kind: "shape", sig: "Report", say: "Everything the report shows: how many grades were sampled, the agreement and the grade table (from 10 on), your own corrections, the flags by reason, and the questions asked and flagged.", subs: [
+          [".flagged_share", "The share of asked questions you flagged, or none when nothing has been asked."]
+        ]},
+        { kind: "fn", sig: "agreement(pairs)", say: "The share of sampled grades where your verdict matches the tutor’s; refuses an empty list." },
+        { kind: "fn", sig: "grade_table(pairs)", say: "Counts the sampled grades in each cell of a 3×3 table: the tutor’s verdict against yours, zeros included." },
+        { kind: "fn", sig: "build_report(conn)", say: "Reads the sampled grades, your own corrections, the flags and the asked questions, and works out the report." }
       ]},
       { name: "ask.py", what: "Ask the book: the search_book tool, running a search the LLM asked for, and the cited answer with every citation checked.", items: [
         { kind: "shape", sig: "SearchBook", say: "The search_book tool’s one argument, query. Its docstring is the tool’s description: the LLM reads it to decide when to search." },
@@ -461,13 +509,13 @@ const TREE = [
         { kind: "fn", sig: "pick_question(state, runtime)", say: "Picks the passage’s next unused question, writing a pool first if it’s empty and counting the try; None if none passed." },
         { kind: "fn", sig: "ask(state, runtime)", say: "Pause 1: hands the question out with interrupt(), and takes your answer back in when the graph is resumed." },
         { kind: "fn", sig: "grade(state, runtime)", say: "Grades your answer, saving the session id with the attempt, then marks the question as asked." },
-        { kind: "fn", sig: "pack_shown(conn, passage_id, question_id, result)", say: "Packs what a graded turn shows: the verdict, what’s missing, wrong or extra, and the quotes (or “I couldn’t find support for this grade”), your grade and flag, the grade picker’s choices, and the passage with its section and pages." },
+        { kind: "fn", sig: "pack_shown(conn, passage_id, question_id, result)", say: "Packs what a graded turn shows: the verdict, what’s missing, wrong or extra, and the quotes (or “I couldn’t find support for this grade”), your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its section and pages." },
         { kind: "fn", sig: "show(state, runtime)", say: "Packs what the turn shows after a grade, with pack_shown()." },
         { kind: "fn", sig: "not_covered(state, runtime)", say: "Packs “the material doesn’t cover this”, or “nothing new on it this session” when every close passage was already asked." },
         { kind: "fn", sig: "skip_passage(state, runtime)", say: "Saves a passage whose questions failed twice as skipped, so it’s never picked again, and logs a warning." },
         { kind: "fn", sig: "ask_book(state, runtime)", say: "Runs Ask the book’s agent on the question you typed and packs what the screen shows; a broken LLM reply costs this question, not the session." },
-        { kind: "fn", sig: "save_feedback(state, runtime)", say: "Saves your grade on the turn’s attempt or a flag on its question, then packs the screen again; refuses a turn with no grade." },
-        { kind: "fn", sig: "wait_for_next(state, runtime)", say: "Pause 2: hands out what the turn shows (and the book’s answer, if you just asked), then takes your reply (the next topic, “You choose”, a question for the book, your grade, a flag, or stop) and puts it in the state." }
+        { kind: "fn", sig: "save_feedback(state, runtime)", say: "Saves your grade on the turn’s attempt (as sampled, when it answers “Is this grade right?”) or a flag on its question, then packs the screen again; refuses a turn with no grade." },
+        { kind: "fn", sig: "wait_for_next(state, runtime)", say: "Pause 2: hands out what the turn shows (and the book’s answer, if you just asked), then takes your reply (the next topic, “You choose”, a question for the book, your grade, a flag, or stop) and puts it in the state. While “Is this grade right?” is pending, it refuses any reply but your answer." }
       ]},
       { name: "build.py", what: "The wiring: which steps exist, in what order they run, and where the turn forks.", items: [
         { kind: "fn", sig: "route_after_pick_passage(state)", say: "After a passage is picked: on to pick_question, or to topic_not_covered when there’s none." },
@@ -500,7 +548,7 @@ const TREE = [
         { kind: "helper", sig: "_run(graph, db_path, session_id, graph_input)", say: "Runs the graph once on a connection of its own, closes it, and gives back the pause note it stopped at." }
       ]},
       { name: "ui.py", what: "The Gradio page: its boxes and buttons, what each click does, and what the screen shows.", items: [
-        { kind: "shape", sig: "Screen", say: "What the page shows after a click, as plain values: the session, a status line, the question and your answer, the grade, the passage, the book’s answer, the grade picker’s choices and title, and whether you can type or choose." },
+        { kind: "shape", sig: "Screen", say: "What the page shows after a click, as plain values: the session, a status line, the question and your answer, the grade, the passage, the book’s answer, the grade picker’s choices and title, the answers to “Is this grade right?”, and whether you can type or choose." },
         { kind: "fn", sig: "result_markdown(shown)", say: "Writes the grade as Markdown (the verdict, your grade and flag, then what’s missing, wrong or extra, and the quotes), or the message shown instead of one." },
         { kind: "fn", sig: "feedback_lines(shown)", say: "Writes your grade and the question’s flag as Markdown lines, if there are any." },
         { kind: "fn", sig: "book_answer_markdown(book_answer)", say: "Writes the book’s answer as Markdown: your question, the answer, and each citation’s section, page and quote; or the message instead." },
@@ -510,7 +558,9 @@ const TREE = [
         { kind: "fn", sig: "on_ask(graph, db_path, session_id, …)", say: "Ask: resumes the paused session with your question for the book, and shows the same turn with the cited answer added." },
         { kind: "fn", sig: "on_feedback(graph, db_path, session_id, …)", say: "Save my grade or Flag: resumes the paused session with your feedback, and shows the same turn with it saved." },
         { kind: "fn", sig: "on_stop(graph, db_path, session_id)", say: "Stop: ends the session and goes back to the start screen." },
-        { kind: "fn", sig: "build_page(graph, db_path)", say: "Lays out the boxes and buttons and connects each click to its handler. Inside it, render() turns a Screen into the boxes’ new values, lock_submit() and lock_ask() grey out Submit and Ask the moment they’re clicked, and save_grade() and flag() refuse a click with nothing picked." }
+        { kind: "fn", sig: "report_markdown(report)", say: "Writes the grading report as Markdown: the agreement and the grade table (or how many sampled grades so far), your own corrections, and the flags." },
+        { kind: "fn", sig: "on_report(db_path)", say: "Opening the Grading report tab: builds the report from the database, as Markdown." },
+        { kind: "fn", sig: "build_page(graph, db_path)", say: "Lays out the Study and Grading report tabs and connects each click to its handler. Inside it, render() turns a Screen into the boxes’ new values, lock_submit() and lock_ask() grey out Submit and Ask the moment they’re clicked, save_grade(), send_sample() and flag() refuse a click with nothing picked, and show_report() fills the report tab when it’s opened." }
       ]},
       { name: "main.py", what: "The web app: one FastAPI server, with the study page mounted at /.", items: [
         { kind: "fn", sig: "create_app(db_path)", say: "Checks the database and the key, builds the graph once for the whole server, and mounts the page in a FastAPI app." }
@@ -575,6 +625,7 @@ const TREE = [
         { kind: "fn", sig: "pick_one(options, prompt)", say: "Prints numbered options and reads a number, asking again until it’s one of them." },
         { kind: "fn", sig: "print_book_answer(book_answer)", say: "Prints the answer to your question for the book, with its citations, or the message instead." },
         { kind: "fn", sig: "read_next(shown)", say: "Reads the next topic, Enter for “You choose”, “? your question” for the book, w for your grade, f to flag the question, or s to stop." },
+        { kind: "fn", sig: "read_sample(shown)", say: "On every 4th grade, asks “Is this grade right?” first and reads the grade you’d give." },
         { kind: "fn", sig: "parse_args()", say: "Reads the command-line options, like --topic." }
       ]},
       { name: "ask.py", what: "Ask the book one question in the terminal, and see every step of the agent loop and the cited answer.", items: [
@@ -595,6 +646,11 @@ const TREE = [
         { kind: "fn", sig: "run_question(conn, question)", say: "Asks one real question and counts the LLM calls it made." },
         { kind: "fn", sig: "report(goal, passed, detail)", say: "Prints one goal as PASS or FAIL." },
         { kind: "fn", sig: "print_answer(shown)", say: "Prints the answer and its citations, or the message instead." },
+        { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
+      ]},
+      { name: "report.py", what: "Prints the grading report in the terminal: the same report as the page’s Grading report tab. Only reads; no LLM calls.", items: [
+        { kind: "fn", sig: "main()", say: "Checks the database is there, builds the report and prints it." },
+        { kind: "fn", sig: "print_report(report)", say: "Prints the agreement and the grade table lined up in columns (or how many sampled grades so far), your own corrections, and the flags by reason." },
         { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
       ]}
     ]
