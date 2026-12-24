@@ -459,3 +459,38 @@ def test_your_grade_and_a_flag_are_saved_and_the_same_pause_comes_back(
     assert notes[3]["shown"]["your_verdict"] == "incorrect"
     assert final["result"].final_verdict == "incorrect"
     assert conn.execute("SELECT your_verdict FROM marks").fetchone()[0] == "incorrect"
+
+
+# --- The fixed sample (M3 concept "Measuring the grader") ------------------------------
+
+
+def test_the_4th_grade_waits_for_is_this_grade_right(monkeypatch: pytest.MonkeyPatch) -> None:
+    """4 turns: the 4th grade asks; your answer is saved as sampled, then the session goes on."""
+    conn = passages(4)
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, [])
+    # The fake grader says "correct"; answering "correct" means you agree.
+    agree = {"stop": False, "topic": None, "grade": "correct"}
+    turns = ["a", YOU_CHOOSE, "b", YOU_CHOOSE, "c", YOU_CHOOSE, "d"]
+
+    run(conn, None, [*turns, agree, STOP], notes)
+
+    asks = [note["shown"]["ask_agreement"] for note in notes if note["pause"] == "next"]
+    # Turns 1–3 don't ask; turn 4 asks; after your answer the same pause doesn't.
+    assert asks == [False, False, False, True, False]
+    mark = conn.execute("SELECT agrees, your_verdict, sampled FROM marks").fetchone()
+    assert tuple(mark) == (1, None, 1)
+
+
+def test_moving_on_without_answering_the_sample_fails_loudly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the 4th grade's pause, a reply without "grade" (here: stop) is refused."""
+    conn = passages(4)
+    fake_tools(monkeypatch, {}, [])
+    turns = ["a", YOU_CHOOSE, "b", YOU_CHOOSE, "c", YOU_CHOOSE, "d"]
+
+    with pytest.raises(ValueError, match="answer 'Is this grade right\\?'"):
+        run(conn, None, [*turns, STOP])
+
+    assert conn.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 0

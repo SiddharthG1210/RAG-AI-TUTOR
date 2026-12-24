@@ -20,15 +20,31 @@ A mark belongs to the attempt and a flag to the question because they judge
 different things: a mark judges how one answer was graded; a flag judges
 the question itself, whoever answers it.
 
+**The fixed sample** (M3 concept "Measuring the grader"). The grades you
+correct on your own are mostly the wrong ones, so they can't say how often
+the grader is right. So on every 4th grade (``is_sampled()``) the tutor asks
+"Is this grade right?" and waits for your answer before you move on. You
+pick the grade you'd give (``sample_choices()``); the tutor's own verdict
+means you agree. The answer is saved as a mark with ``sampled = 1``, and
+the grading report (``tutor.report``) reads only those marks. The sample is
+fixed because it's chosen before you've said anything about the grade: it
+can't lean towards the grades you'd want to correct.
+
 This module only checks what it's given and saves it; it has no LLM call.
-The study loop's ``save_feedback`` step calls it.
+The study loop's ``save_feedback`` step calls it, and its ``show`` step
+calls ``is_sampled()``.
 """
 
 import sqlite3
 from typing import get_args
 
-from tutor.db import get_attempt, save_flag, save_mark
-from tutor.grading import Verdict
+from tutor.db import get_attempt, save_flag, save_mark, supported_attempt_number
+from tutor.grading import GradedAnswer, Verdict
+
+SAMPLE_EVERY = 4
+"""Every 4th supported grade is in the grading report's fixed sample
+(PLAN.md › Roadmap › M3 "Measuring the grader"). At about 1 grade in 4, 10
+sampled grades (the report's minimum) take about 40 graded answers."""
 
 VERDICTS: tuple[str, ...] = get_args(Verdict)
 """The three verdicts, in the order the grade picker lists them: ("correct",
@@ -67,11 +83,67 @@ def grade_choices(tutor_verdict: str | None, your_verdict: str | None) -> list[s
     return [verdict for verdict in VERDICTS if verdict != in_force]
 
 
-def correct_grade(conn: sqlite3.Connection, attempt_id: int, verdict: str) -> str | None:
-    """Save your grade for one attempt ("Grade is wrong", or "Give your grade").
+def is_sampled(conn: sqlite3.Connection, result: GradedAnswer) -> bool:
+    """Say whether a turn's grade is in the grading report's fixed sample: every 4th one.
 
-    If the verdict you pick is the tutor's own (taking a correction back),
-    the mark records that you agree, and the tutor's grade stands again.
+    Only a fresh grade whose quotes checked out can be sampled:
+
+    - A reused grade is an earlier attempt shown again (the same answer sent
+      twice), so it already had its chance to be sampled.
+    - An unsupported grade isn't shown ("I couldn't find support for this
+      grade"), so there's no tutor verdict to agree or disagree with.
+
+    The rest are counted in the order they were saved, and the 4th, 8th,
+    12th … are sampled. The rule never looks at the grade itself, which is
+    what keeps the sample fair.
+
+    Args:
+        conn: An open connection.
+        result: What ``grade_answer()`` handed back for the turn.
+
+    Returns:
+        True if the tutor should ask "Is this grade right?" for this grade.
+
+    Raises:
+        ValueError: If ``result`` says it's a fresh, supported grade but its
+            attempt isn't in the attempts table as one.
+    """
+    if result.reused or not result.supported:
+        return False
+    # "%" is the remainder after dividing: 8 % 4 == 0, so the 8th is sampled.
+    return supported_attempt_number(conn, result.attempt_id) % SAMPLE_EVERY == 0
+
+
+def sample_choices(tutor_verdict: str) -> list[tuple[str, str]]:
+    """List the answers to "Is this grade right?": one per verdict, the tutor's meaning yes.
+
+    You pick the grade you'd give. Picking the tutor's own verdict means you
+    agree, so ``correct_grade()`` saves an agreeing mark for it.
+
+    Args:
+        tutor_verdict: The tutor's verdict on the sampled grade.
+
+    Returns:
+        ``(label, verdict)`` pairs in ``VERDICTS`` order, e.g. for "partly
+        correct": ``[("No: it's correct", "correct"), ("Yes: partly correct
+        is right", "partly correct"), ("No: it's incorrect", "incorrect")]``.
+        The page shows the labels and sends back the verdict; the terminal
+        numbers the labels.
+    """
+    return [
+        (f"Yes: {verdict} is right" if verdict == tutor_verdict else f"No: it's {verdict}", verdict)
+        for verdict in VERDICTS
+    ]
+
+
+def correct_grade(
+    conn: sqlite3.Connection, attempt_id: int, verdict: str, sampled: bool = False
+) -> str | None:
+    """Save your grade for one attempt ("Grade is wrong", "Give your grade" or the sample's ask).
+
+    If the verdict you pick is the tutor's own (taking a correction back, or
+    answering "yes" to "Is this grade right?"), the mark records that you
+    agree, and the tutor's grade stands.
 
     Args:
         conn: An open connection.
@@ -79,10 +151,13 @@ def correct_grade(conn: sqlite3.Connection, attempt_id: int, verdict: str) -> st
             reused grade it's the earlier attempt, which is right: it holds
             the very same answer.
         verdict: Your verdict: "correct", "partly correct" or "incorrect".
+        sampled: True when this answers "Is this grade right?" on a grade
+            in the fixed sample (M3 concept "Measuring the grader"); the
+            mark is then saved with ``sampled = 1``.
 
     Returns:
         Your verdict as it now stands, or ``None`` when you picked the
-        tutor's own verdict (so the tutor's grade counts again).
+        tutor's own verdict (so the tutor's grade counts).
 
     Raises:
         ValueError: If ``verdict`` isn't one of the three, or no attempt has
@@ -95,7 +170,7 @@ def correct_grade(conn: sqlite3.Connection, attempt_id: int, verdict: str) -> st
     # unsupported grade was never shown, so there's nothing to agree with.
     agrees = bool(attempt["supported"]) and verdict == attempt["verdict"]
     your_verdict = None if agrees else verdict
-    save_mark(conn, attempt_id, your_verdict)
+    save_mark(conn, attempt_id, your_verdict, sampled)
     return your_verdict
 
 

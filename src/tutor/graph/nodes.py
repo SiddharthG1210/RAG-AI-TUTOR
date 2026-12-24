@@ -41,6 +41,11 @@ During the same pause you can also give your feedback (M3 concept
     + result (with your verdict), shown (repacked), feedback cleared
        │ wait_for_next  PAUSE 2 again: hands out the repacked shown
 
+On every 4th grade (M3 concept "Measuring the grader"), ``show`` packs
+``shown["ask_agreement"] = True``, and the first reply at this pause must be
+your answer to "Is this grade right?": it carries ``"grade"`` and takes the
+same path through ``save_feedback``, which saves it as a sampled mark.
+
 Two more nodes sit on the forks: ``not_covered`` packs "the material doesn't
 cover this" as ``shown`` (a typed topic with no passage close enough), and
 ``skip_passage`` saves a passage whose questions failed twice, so it's never
@@ -73,6 +78,7 @@ from langgraph.types import interrupt
 
 from tutor.db import (
     get_flag,
+    get_mark,
     get_passage,
     get_question,
     mark_question_used,
@@ -82,7 +88,13 @@ from tutor.db import (
     save_skip,
     skipped_passage_ids,
 )
-from tutor.feedback import FLAG_REASONS, correct_grade, flag_question, grade_choices
+from tutor.feedback import (
+    FLAG_REASONS,
+    correct_grade,
+    flag_question,
+    grade_choices,
+    is_sampled,
+)
 from tutor.grading import GradedAnswer, grade_answer
 from tutor.graph.agent import ask_the_book, build_agent_graph, shown_answer
 from tutor.graph.state import Context, State
@@ -278,6 +290,13 @@ def pack_shown(
         grade picker offers), and ``flag`` (``{"reason": <label>, "note":
         ...}`` or ``None``).
 
+        And ``ask_agreement`` (M3 concept "Measuring the grader"): True when
+        this grade is in the grading report's fixed sample and you haven't
+        answered "Is this grade right?" yet. The page and the terminal then
+        ask it before anything else, and ``wait_for_next`` refuses a reply
+        that doesn't answer it. Always False for "no_support": an
+        unsupported grade is never sampled.
+
         ``"passage"`` is ``{"section": "1.3.1.2 Classification", "pages":
         "23–24", "text": ...}``.
     """
@@ -295,6 +314,11 @@ def pack_shown(
     flag = get_flag(conn, question_id)
     # The tutor's verdict counts only if its quotes checked out.
     tutor_verdict = result.grade.verdict if result.supported else None
+    # The sample's ask is pending until a sampled mark is saved for this
+    # attempt. It's worked out from the database each time, so after
+    # save_feedback saves your answer, packing again turns it off.
+    mark = get_mark(conn, result.attempt_id)
+    answered = mark is not None and bool(mark["sampled"])
     feedback = {
         "your_verdict": result.your_verdict,
         "grade_choices": grade_choices(tutor_verdict, result.your_verdict),
@@ -302,6 +326,7 @@ def pack_shown(
         "flag": None
         if flag is None
         else {"reason": FLAG_REASONS[flag["reason"]], "note": flag["note"]},
+        "ask_agreement": is_sampled(conn, result) and not answered,
     }
     if not result.supported:
         # The grade's quotes weren't all found in the passage (or it had none),
@@ -428,6 +453,10 @@ def save_feedback(state: State, runtime: Runtime[Context]) -> dict:
     pause after a turn, like ``ask_book``, so you see the result on the
     same screen and can still ask the book, flag, or move on.
 
+    It also saves your answer to "Is this grade right?" (M3 concept
+    "Measuring the grader"): while ``shown["ask_agreement"]`` is True, the
+    grade in ``feedback`` is that answer, and its mark is saved as sampled.
+
     Args:
         state: Needs ``feedback``, ``shown``, ``passage_id``, ``question_id``
             and ``result``.
@@ -451,7 +480,11 @@ def save_feedback(state: State, runtime: Runtime[Context]) -> dict:
         raise ValueError("There's no grade on this turn to give feedback on.")
     result = state["result"]
     if "grade" in feedback:
-        your_verdict = correct_grade(conn, result.attempt_id, feedback["grade"])
+        # While "Is this grade right?" is pending, a grade is its answer
+        # (M3 concept "Measuring the grader"), so the mark is saved as
+        # sampled. Afterwards, a grade is "Grade is wrong" as usual.
+        sampled = state["shown"]["ask_agreement"]
+        your_verdict = correct_grade(conn, result.attempt_id, feedback["grade"], sampled)
         # A GradedAnswer is frozen (it can't be changed in place), so
         # dataclasses.replace() makes a copy with one field changed.
         result = dataclasses.replace(result, your_verdict=your_verdict)
@@ -474,6 +507,10 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     the same way: the reply carries ``"grade"`` or ``"flag"``, and
     ``save_feedback`` saves it before this pause comes round again.
 
+    On a grade in the grading report's fixed sample (M3 concept "Measuring
+    the grader"), the first reply must answer "Is this grade right?": it
+    carries ``"grade"``, and ``save_feedback`` saves it as a sampled mark.
+
     Both paths into this node write ``shown`` first (``show`` after a grade,
     ``not_covered`` otherwise), so the note always describes this turn.
 
@@ -486,6 +523,10 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
         ``{"stop": ..., "topic": ..., "book_question": ..., "feedback": ...,
         "book_answer": None}``: the first four from the caller's reply;
         ``book_answer`` is cleared once it has been handed out.
+
+    Raises:
+        ValueError: If "Is this grade right?" is pending and the reply
+            doesn't answer it (it has no ``"grade"``).
     """
     # pause 2.
     # 1. Call interrupt() with {"pause": "next", "shown": <what to show>,
@@ -500,7 +541,20 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     reply = interrupt(
         {"pause": "next", "shown": state["shown"], "book_answer": state.get("book_answer")}
     )
-    # 2. Return the reply's "stop", "topic", "ask" (as book_question) and
+    # 2. A grade in the fixed sample (M3 concept "Measuring the grader") must
+    #    be answered before anything else: a sample you could skip would
+    #    lose the grades you weren't sure about, and lean the agreement the
+    #    same way as counting only your corrections. The page and the
+    #    terminal only offer the answer then, so a reply without "grade" is
+    #    a bug in the caller. Raising here leaves the session paused where
+    #    it was: the checkpointer still holds the state from before.
+    #    .get(), because not_covered's shown has no feedback keys.
+    if state["shown"].get("ask_agreement") and "grade" not in reply:
+        raise ValueError(
+            "This grade is in the grading report's sample: "
+            "answer 'Is this grade right?' before moving on."
+        )
+    # 3. Return the reply's "stop", "topic", "ask" (as book_question) and
     #    feedback, so the routing function can choose, and clear book_answer:
     #    it's been shown. The feedback dict keeps only the "grade" and "flag"
     #    keys the reply has; an empty one becomes None ("no feedback").

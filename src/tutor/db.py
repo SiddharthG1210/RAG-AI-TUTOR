@@ -26,7 +26,9 @@ Tables arrive milestone by milestone (PLAN.md › Data). This module has:
   Ask the book question, with the answer, what it cited, and how it ended.
 - **marks** (M3 concept "Capturing your feedback"): your verdict on a grade,
   one row per attempt. "Grade is wrong" writes it; the same-answer check
-  reads it first, so your grade wins.
+  reads it first, so your grade wins. From M3 concept "Measuring the
+  grader", your answer to "Is this grade right?" on every 4th grade is saved
+  here too, with ``sampled = 1``, and the grading report reads those rows.
 - **flags** (same concept): a question you flagged, with one of 4 reasons,
   one row per question. A flagged question leaves the pool.
 """
@@ -798,18 +800,24 @@ def get_attempt(conn: sqlite3.Connection, attempt_id: int) -> sqlite3.Row:
     return row
 
 
-def save_mark(conn: sqlite3.Connection, attempt_id: int, your_verdict: str | None) -> None:
+def save_mark(
+    conn: sqlite3.Connection, attempt_id: int, your_verdict: str | None, sampled: bool = False
+) -> None:
     """Save your verdict on one attempt's grade, replacing any mark it already has.
 
-    M3 concept "Capturing your feedback". ``tutor.feedback.correct_grade()``
-    decides what to pass: your verdict when it differs from the tutor's, or
-    ``None`` when you agree with the tutor after all.
+    M3 concepts "Capturing your feedback" and "Measuring the grader".
+    ``tutor.feedback.correct_grade()`` decides what to pass: your verdict
+    when it differs from the tutor's, or ``None`` when you agree with the
+    tutor.
 
     Args:
         conn: An open connection.
         attempt_id: The attempt whose grade you're marking.
         your_verdict: Your verdict ("correct", "partly correct" or
             "incorrect"), or ``None`` to agree with the tutor's.
+        sampled: True when this is your answer to "Is this grade right?",
+            asked because the grade is in the grading report's fixed sample;
+            False (the default) when you chose to correct the grade yourself.
 
     Raises:
         sqlite3.IntegrityError: If no attempt has that id (the foreign key).
@@ -817,16 +825,21 @@ def save_mark(conn: sqlite3.Connection, attempt_id: int, your_verdict: str | Non
     # An "upsert": INSERT a new row, but if one already exists for this
     # attempt_id (the UNIQUE column), "ON CONFLICT ... DO UPDATE" changes
     # that row instead of failing. "excluded" is SQLite's name for the row
-    # that was about to be inserted. sampled is left alone, so a grade from
-    # the fixed sample (M3 concept "Measuring the grader") stays sampled
-    # when you change your mind about it.
+    # that was about to be inserted.
+    #
+    # sampled can only go from 0 to 1, never back: MAX() of the saved value
+    # and the new one. So a grade from the fixed sample stays sampled when
+    # you change your mind about it later with "Grade is wrong" (which
+    # passes sampled=False), and the report keeps counting your latest
+    # verdict on it.
     with conn:
         conn.execute(
-            "INSERT INTO marks (attempt_id, agrees, your_verdict) VALUES (?, ?, ?) "
+            "INSERT INTO marks (attempt_id, agrees, your_verdict, sampled) VALUES (?, ?, ?, ?) "
             "ON CONFLICT (attempt_id) DO UPDATE SET agrees = excluded.agrees, "
-            "your_verdict = excluded.your_verdict, marked_at = CURRENT_TIMESTAMP",
+            "your_verdict = excluded.your_verdict, "
+            "sampled = MAX(marks.sampled, excluded.sampled), marked_at = CURRENT_TIMESTAMP",
             # int(True) is 1: you agree exactly when there's no verdict of yours.
-            (attempt_id, int(your_verdict is None), your_verdict),
+            (attempt_id, int(your_verdict is None), your_verdict, int(sampled)),
         )
 
 
@@ -918,3 +931,118 @@ def get_flag(conn: sqlite3.Connection, question_id: int) -> sqlite3.Row | None:
         question is the normal case.
     """
     return conn.execute("SELECT * FROM flags WHERE question_id = ?", (question_id,)).fetchone()
+
+
+# --- The grading report (M3 concept "Measuring the grader") ----------------------------
+
+
+def supported_attempt_number(conn: sqlite3.Connection, attempt_id: int) -> int:
+    """Return where a supported attempt falls among all supported attempts: 1st, 2nd, 3rd and on.
+
+    ``tutor.feedback.is_sampled()`` asks "Is this grade right?" when this
+    number is a multiple of 4. Counting rows of the attempts table, instead
+    of keeping a counter somewhere, means the count needs no table of its
+    own and is the same after a server restart.
+
+    Args:
+        conn: An open connection.
+        attempt_id: A supported attempt (its quotes checked out).
+
+    Returns:
+        How many supported attempts have an id up to and including this one.
+        Ids only grow, so that's this attempt's place in the order they were
+        saved.
+
+    Raises:
+        ValueError: If no attempt has that id, or its quotes didn't check out
+            (an unsupported grade has no place in the count).
+    """
+    # get_attempt() raises ValueError for an id that matches nothing.
+    if not get_attempt(conn, attempt_id)["supported"]:
+        raise ValueError(f"Attempt {attempt_id} isn't supported, so it isn't counted.")
+    # COUNT(*) counts the rows the WHERE keeps; fetchone()[0] is that number.
+    return conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE supported = 1 AND id <= ?", (attempt_id,)
+    ).fetchone()[0]
+
+
+def sampled_grade_pairs(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Return every sampled grade as a pair: (the tutor's verdict, your verdict).
+
+    Only marks with ``sampled = 1``: the grades the tutor asked you about,
+    whatever you thought of them. Grades you chose to correct yourself are
+    left out, because you mostly correct the wrong ones, which would make
+    the grader look worse than it is.
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        One pair per sampled grade, oldest first, e.g. ``("correct",
+        "partly correct")``. When you agreed, both halves are the tutor's
+        verdict: an agreeing mark stores no verdict of yours (NULL), and
+        ``COALESCE()`` swaps that NULL for the tutor's. An empty list when
+        nothing has been sampled yet.
+    """
+    # The JOIN puts each mark next to its attempt, which holds the tutor's
+    # verdict. COALESCE(a, b) gives a, or b when a is NULL. Your latest
+    # verdict counts: changing your mind later updates the same mark.
+    rows = conn.execute(
+        "SELECT attempts.verdict, COALESCE(marks.your_verdict, attempts.verdict) "
+        "FROM marks JOIN attempts ON attempts.id = marks.attempt_id "
+        "WHERE marks.sampled = 1 ORDER BY marks.id"
+    )
+    # Each row has two columns, so unpacking it gives the pair.
+    return [(tutor_verdict, your_verdict) for tutor_verdict, your_verdict in rows]
+
+
+def count_own_corrections(conn: sqlite3.Connection) -> int:
+    """Count the grades you corrected yourself, outside the fixed sample.
+
+    The report shows this number on its own, next to the agreement, never
+    mixed into it (see ``sampled_grade_pairs()``).
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        How many marks have ``sampled = 0`` and a verdict of yours. A mark
+        that agrees (you took a correction back) isn't a correction.
+    """
+    return conn.execute(
+        "SELECT COUNT(*) FROM marks WHERE sampled = 0 AND your_verdict IS NOT NULL"
+    ).fetchone()[0]
+
+
+def count_flags_by_reason(conn: sqlite3.Connection) -> dict[str, int]:
+    """Count the flagged questions for each flag reason.
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        The reason's saved id → how many questions carry it, e.g.
+        ``{"ambiguous": 2, "messy_text": 1}``. A reason nobody used isn't in
+        the dict; ``tutor.report.build_report()`` fills in the zeros.
+    """
+    # GROUP BY makes one group per distinct reason, and COUNT(*) counts the
+    # rows in each. Each question has at most one flag (UNIQUE question_id),
+    # so rows and questions are the same count.
+    rows = conn.execute("SELECT reason, COUNT(*) FROM flags GROUP BY reason")
+    return {reason: count for reason, count in rows}
+
+
+def count_asked_questions(conn: sqlite3.Connection) -> int:
+    """Count the questions you've been asked: the ones marked used.
+
+    The report divides the flagged questions by this number. You can only
+    flag a question you've seen, so the questions written but never asked
+    aren't counted.
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        How many questions have ``used = 1``.
+    """
+    return conn.execute("SELECT COUNT(*) FROM questions WHERE used = 1").fetchone()[0]
