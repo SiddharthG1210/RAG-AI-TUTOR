@@ -271,9 +271,13 @@ def test_show_packs_the_grade_and_the_passage_with_its_pages(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A supported grade: the verdict, every list, and the passage with its page range."""
-    _conn, runtime, ids = setup()
-    result = GradedAnswer(attempt_id=1, grade=GRADE, supported=True, reused=False)
-    state = {"passage_id": ids[1], "question_id": 1, "result": result}
+    conn, runtime, ids = setup()
+    # A real attempt: show asks the attempts table whether it's in the sample.
+    save_questions(conn, ids[1], [a_question("Why?")], "v")
+    question_id = conn.execute("SELECT id FROM questions").fetchone()["id"]
+    attempt_id = save_attempt(conn, question_id, SESSION, "a", "a", GRADE, True, "v", "m", "s")
+    result = GradedAnswer(attempt_id, grade=GRADE, supported=True, reused=False)
+    state = {"passage_id": ids[1], "question_id": question_id, "result": result}
     assert show(state, runtime) == {
         "shown": {
             "kind": "graded",
@@ -287,6 +291,8 @@ def test_show_packs_the_grade_and_the_passage_with_its_pages(
             "your_verdict": None,
             "grade_choices": ["correct", "incorrect"],
             "flag": None,
+            # The 1st supported grade: not in the sample (every 4th is).
+            "ask_agreement": False,
             "passage": {
                 "section": "1.3.1.2 Classification",
                 "pages": "10–11",
@@ -310,6 +316,8 @@ def test_show_an_unsupported_grade_packs_the_message_instead() -> None:
         "your_verdict": None,
         "grade_choices": ["correct", "partly correct", "incorrect"],
         "flag": None,
+        # An unsupported grade is never in the sample.
+        "ask_agreement": False,
         # A passage on one page shows that one page number.
         "passage": {"section": "1.3.1.2 Classification", "pages": "9", "text": "First passage …"},
     }
@@ -408,3 +416,57 @@ def test_save_feedback_refuses_a_turn_with_no_grade() -> None:
 
     with pytest.raises(ValueError, match="no grade"):
         save_feedback({**state, "shown": shown, "feedback": {"grade": "correct"}}, runtime)
+
+
+# --- The fixed sample (M3 concept "Measuring the grader") ------------------------------
+
+
+def fourth_grade() -> tuple[sqlite3.Connection, Runtime[Context], dict]:
+    """Make a database with 4 supported attempts, and the state of the turn graded 4th.
+
+    Returns:
+        The connection, the Runtime, and the state after ``show``: the 4th
+        supported grade is in the fixed sample.
+    """
+    conn, runtime, ids = setup()
+    save_questions(conn, ids[1], [a_question("Why?")], "v")
+    question_id = conn.execute("SELECT id FROM questions").fetchone()["id"]
+    for number in range(4):
+        answer = f"answer {number}"
+        attempt_id = save_attempt(
+            conn, question_id, SESSION, answer, answer, GRADE, True, "v", "m", "s"
+        )
+    result = GradedAnswer(attempt_id, GRADE, supported=True, reused=False)
+    state = {"passage_id": ids[1], "question_id": question_id, "result": result}
+    state["shown"] = show(state, runtime)["shown"]
+    return conn, runtime, state
+
+
+def test_show_asks_is_this_grade_right_on_the_4th_grade() -> None:
+    """The 4th supported grade: shown says to ask (graded_turn()'s 1st grade said not to)."""
+    _conn, _runtime, state = fourth_grade()
+    assert state["shown"]["ask_agreement"] is True
+
+
+def test_save_feedback_saves_the_samples_answer_as_sampled_and_stops_asking() -> None:
+    """Yes (the tutor's verdict) → an agreeing sampled mark; the ask is off once saved."""
+    conn, runtime, state = fourth_grade()
+
+    update = save_feedback({**state, "feedback": {"grade": "partly correct"}}, runtime)
+
+    mark = conn.execute("SELECT agrees, your_verdict, sampled FROM marks").fetchone()
+    assert tuple(mark) == (1, None, 1)
+    assert update["shown"]["ask_agreement"] is False
+    # Agreeing leaves the tutor's grade standing.
+    assert update["result"].final_verdict == "partly correct"
+
+
+def test_after_the_samples_answer_a_grade_is_grade_is_wrong_and_stays_sampled() -> None:
+    """Changing your mind later updates the same mark, which stays in the sample."""
+    conn, runtime, state = fourth_grade()
+    answered = save_feedback({**state, "feedback": {"grade": "partly correct"}}, runtime)
+
+    save_feedback({**state, **answered, "feedback": {"grade": "incorrect"}}, runtime)
+
+    mark = conn.execute("SELECT agrees, your_verdict, sampled FROM marks").fetchone()
+    assert tuple(mark) == (0, "incorrect", 1)

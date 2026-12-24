@@ -15,6 +15,9 @@ import pytest
 from tutor.ask import BookAnswer, Citation
 from tutor.db import (
     connect,
+    count_asked_questions,
+    count_flags_by_reason,
+    count_own_corrections,
     find_attempt,
     find_marked_attempt,
     get_attempt,
@@ -29,6 +32,7 @@ from tutor.db import (
     next_new_passage,
     next_unused_question,
     passages_asked_in_session,
+    sampled_grade_pairs,
     save_ask,
     save_attempt,
     save_chapter,
@@ -37,6 +41,7 @@ from tutor.db import (
     save_questions,
     save_skip,
     skipped_passage_ids,
+    supported_attempt_number,
 )
 from tutor.grading import Grade
 from tutor.ingest.pdf import Paragraph, Topic
@@ -461,3 +466,90 @@ def test_a_flagged_question_leaves_the_pool_and_a_second_flag_replaces_the_first
     assert conn.execute("SELECT COUNT(*) FROM flags").fetchone()[0] == 1
     flag = get_flag(conn, question_id)
     assert (flag["reason"], flag["note"]) == ("incorrect", "the passage says the opposite")
+
+
+# --- the grading report (M3 concept "Measuring the grader") ----------------------------
+
+
+def graded_attempts(conn: sqlite3.Connection, grades: list[tuple[str, bool]]) -> list[int]:
+    """Save one question and one attempt at it per (verdict, supported) pair, in order.
+
+    Args:
+        conn: An empty in-memory database.
+        grades: Each attempt's tutor verdict and whether its quotes checked out.
+
+    Returns:
+        The attempts' ids, in the order given.
+    """
+    question_id = a_question_id(conn)
+    ids = []
+    for number, (verdict, supported) in enumerate(grades):
+        # model_copy(update=...) makes a copy of the Grade with another verdict.
+        grade = GRADE.model_copy(update={"verdict": verdict})
+        # A different answer each time, so each attempt is its own.
+        answer = f"answer {number}"
+        ids.append(
+            save_attempt(conn, question_id, None, answer, answer, grade, supported, "v", "m", "s")
+        )
+    return ids
+
+
+def test_a_sampled_mark_stays_sampled_when_you_change_your_mind() -> None:
+    """Your answer to the sample's ask saves sampled = 1; a later "Grade is wrong" keeps it."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn)
+
+    save_mark(conn, attempt_id, None, sampled=True)
+    save_mark(conn, attempt_id, "incorrect")
+
+    mark = get_mark(conn, attempt_id)
+    assert (mark["agrees"], mark["your_verdict"], mark["sampled"]) == (0, "incorrect", 1)
+
+
+def test_supported_attempt_number_counts_only_supported_attempts() -> None:
+    """1st, (an unsupported one isn't counted), 2nd; an unsupported or missing id fails loudly."""
+    conn = connect(":memory:")
+    first, unsupported, second = graded_attempts(
+        conn, [("correct", True), ("correct", False), ("incorrect", True)]
+    )
+
+    assert supported_attempt_number(conn, first) == 1
+    assert supported_attempt_number(conn, second) == 2
+    with pytest.raises(ValueError, match="isn't supported"):
+        supported_attempt_number(conn, unsupported)
+    with pytest.raises(ValueError, match="No attempt"):
+        supported_attempt_number(conn, second + 1)
+
+
+def test_sampled_grade_pairs_hold_both_verdicts_and_leave_out_your_own_corrections() -> None:
+    """Agreeing → (tutor's, tutor's); disagreeing → (tutor's, yours); unsampled marks left out."""
+    conn = connect(":memory:")
+    agreed, disagreed, corrected = graded_attempts(
+        conn, [("correct", True), ("incorrect", True), ("correct", True)]
+    )
+    save_mark(conn, agreed, None, sampled=True)
+    save_mark(conn, disagreed, "partly correct", sampled=True)
+    save_mark(conn, corrected, "incorrect")
+
+    assert sampled_grade_pairs(conn) == [
+        ("correct", "correct"),
+        ("incorrect", "partly correct"),
+    ]
+
+
+def test_the_report_counts_corrections_flags_and_asked_questions() -> None:
+    """Own corrections: unsampled marks with a verdict; flags by reason; questions marked used."""
+    conn = connect(":memory:")
+    ids = graded_attempts(conn, [("correct", True)] * 4)
+    save_mark(conn, ids[0], "incorrect")  # a correction of your own
+    save_mark(conn, ids[1], None)  # a correction taken back: not a correction
+    save_mark(conn, ids[2], "incorrect", sampled=True)  # in the sample: counted there
+    question_id = get_attempt(conn, ids[0])["question_id"]
+    save_flag(conn, question_id, "ambiguous", None)
+
+    assert count_own_corrections(conn) == 1
+    assert count_flags_by_reason(conn) == {"ambiguous": 1}
+    # The question was never marked used, so nothing has been asked yet.
+    assert count_asked_questions(conn) == 0
+    mark_question_used(conn, question_id)
+    assert count_asked_questions(conn) == 1

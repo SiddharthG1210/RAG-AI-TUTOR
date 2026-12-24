@@ -23,6 +23,10 @@ a flag (f) work the same way (M3 concept "Capturing your feedback"): the
 loop saves them, and the same pause comes round again with a line saying
 what was saved.
 
+On 1 grade in every 4 (M3 concept "Measuring the grader"), the pause first
+asks "Is this grade right?" and reads the grade you'd give before anything
+else; the answer goes into the grading report (``scripts/report.py``).
+
 The browser page (``src/tutor/api/``) is the other caller: it hands out and
 reads the same notes, one click at a time.
 
@@ -47,7 +51,7 @@ from pathlib import Path
 from langgraph.types import Command
 
 from tutor.db import connect
-from tutor.feedback import FLAG_REASONS
+from tutor.feedback import FLAG_REASONS, SAMPLE_EVERY, sample_choices
 from tutor.graph.build import build_graph
 from tutor.graph.state import Context
 from tutor.llm import FreeLimitReached
@@ -220,6 +224,30 @@ def read_next(shown: dict) -> dict:
     return {"stop": False, "topic": line or None}
 
 
+def read_sample(shown: dict) -> dict:
+    """At pause 2 on a sampled grade, ask "Is this grade right?" and read the grade you'd give.
+
+    M3 concept "Measuring the grader". Nothing else is offered until it's
+    answered: the study loop refuses any other reply while it's pending.
+
+    Args:
+        shown: ``note["shown"]``, with ``ask_agreement`` True and the
+            tutor's ``verdict``.
+
+    Returns:
+        The reply ``wait_for_next`` expects, with your answer under
+        ``"grade"``: the tutor's own verdict means you agree.
+    """
+    print(
+        f"\nIs this grade right? 1 grade in every {SAMPLE_EVERY} is checked like this, "
+        "to measure how often the tutor grades the way you would."
+    )
+    choices = sample_choices(shown["verdict"])
+    # Number the labels; the pick's index finds its verdict.
+    pick = pick_one([label for label, _verdict in choices], "The grade you'd give")
+    return {"stop": False, "topic": None, "grade": choices[pick][1]}
+
+
 def run_session(conn: sqlite3.Connection, topic: str | None) -> None:
     """Run one study session: start the graph, then resume it at every pause until it ends.
 
@@ -257,7 +285,11 @@ def run_session(conn: sqlite3.Connection, topic: str | None) -> None:
                 print_feedback(note["shown"])
             else:
                 print_shown(note["shown"])
-            reply = read_next(note["shown"])
+            # A grade in the fixed sample is asked about first (M3).
+            if note["shown"].get("ask_agreement"):
+                reply = read_sample(note["shown"])
+            else:
+                reply = read_next(note["shown"])
         result = graph.invoke(Command(resume=reply), config, context=context)
 
 

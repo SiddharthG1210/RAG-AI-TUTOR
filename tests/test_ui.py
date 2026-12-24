@@ -21,9 +21,11 @@ from tutor.api.ui import (
     book_answer_markdown,
     on_ask,
     on_feedback,
+    on_report,
     on_stop,
     on_study,
     on_submit,
+    report_markdown,
     result_markdown,
     screen_after,
 )
@@ -33,6 +35,7 @@ from tutor.graph import nodes
 from tutor.graph.build import build_graph
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import FreeLimitReached
+from tutor.report import Report
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="correct")
 
@@ -47,6 +50,7 @@ GRADED = {
     "your_verdict": None,
     "grade_choices": ["correct", "incorrect"],
     "flag": None,
+    "ask_agreement": False,
     "passage": {"section": "1.3.1.2 Classification", "pages": "10–11", "text": "It is much …"},
 }
 """A ``shown`` dict as the ``show`` node packs it."""
@@ -272,6 +276,7 @@ def test_no_support_shows_your_grade_after_the_message_and_offers_all_three() ->
         "your_verdict": "incorrect",
         "grade_choices": ["correct", "partly correct"],
         "flag": None,
+        "ask_agreement": False,
         "passage": GRADED["passage"],
     }
     screen = screen_after("s1", {"pause": "next", "shown": shown}, "Why?", "my answer")
@@ -302,3 +307,71 @@ def test_save_my_grade_then_flag_click_by_click(tmp_path: Path) -> None:
     flagged = on_feedback(graph, path, graded.session_id, "Why?", "it is easier", flag)
     assert "*Flagged: Messy formula or code. It won't be asked again.*" in flagged.result
     assert "**Your grade: partly correct**" in flagged.result
+
+
+# --- The fixed sample and the grading report (M3 concept "Measuring the grader") -------
+
+
+def test_a_sampled_grade_asks_first_and_offers_nothing_else() -> None:
+    """ask_agreement → the three answers, the tutor's labelled yes; the rest waits."""
+    shown = {**GRADED, "ask_agreement": True}
+    screen = screen_after("s1", {"pause": "next", "shown": shown}, "Why?", "my answer")
+    assert screen.sample_choices == (
+        ("No: it's correct", "correct"),
+        ("Yes: partly correct is right", "partly correct"),
+        ("No: it's incorrect", "incorrect"),
+    )
+    # choosing=False hides the topic box, Ask the book and the feedback section.
+    assert screen.choosing is False
+    # The grade and the passage stay on screen, to judge it by.
+    assert screen.result == result_markdown(shown)
+    assert screen.passage == "It is much …"
+
+
+def test_an_ordinary_grade_has_no_samples_ask() -> None:
+    """ask_agreement False → no ask, and the usual choice of what's next."""
+    screen = screen_after("s1", {"pause": "next", "shown": GRADED}, "Why?", "my answer")
+    assert screen.sample_choices is None
+    assert screen.choosing is True
+
+
+def test_report_markdown_shows_the_agreement_and_both_tables() -> None:
+    """From 10 sampled grades: the agreement with its count, the grade table, the flags."""
+    report = Report(
+        sampled=10,
+        agreement=0.8,
+        grade_table={
+            "correct": {"correct": 4, "partly correct": 1, "incorrect": 0},
+            "partly correct": {"correct": 0, "partly correct": 3, "incorrect": 0},
+            "incorrect": {"correct": 0, "partly correct": 1, "incorrect": 1},
+        },
+        own_corrections=3,
+        flags_by_reason={"Ambiguous": 2, "Incorrect": 0},
+        questions_asked=40,
+        questions_flagged=2,
+    )
+    text = report_markdown(report)
+    assert "**Agreement: 80%** (8 of 10 sampled grades)" in text
+    assert "| Tutor ↓ / You → | correct | partly correct | incorrect |" in text
+    assert "| **correct** | 4 | 1 | 0 |" in text
+    assert "Grades you corrected outside the sample: 3" in text
+    assert "**Flags:** 2 of 40 asked questions (5%)" in text
+    assert "| Ambiguous | 2 |" in text
+
+
+def test_report_markdown_below_10_says_how_far_the_sample_is() -> None:
+    """3 sampled grades: how many so far and about how many answers to go; no table."""
+    report = Report(3, None, None, 0, {"Ambiguous": 0}, 0, 0)
+    text = report_markdown(report)
+    assert "3 of 10 sampled grades so far" in text
+    assert "about 28 more graded answers" in text
+    assert "Tutor ↓" not in text
+    # Nothing asked yet: no share to show.
+    assert "**Flags:** 0 of 0 asked questions\n" in text
+
+
+def test_opening_the_report_tab_builds_it_from_the_database(tmp_path: Path) -> None:
+    """on_report() reads the database file: nothing sampled yet, so 0 of 10."""
+    text = on_report(make_db(tmp_path))
+    assert text.startswith("## Grading report")
+    assert "0 of 10 sampled grades so far" in text

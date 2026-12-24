@@ -36,6 +36,15 @@ when the tutor's grade wasn't supported) and "Flag" with the 4 reasons and
 an optional note. Each sends its reply to the paused session the same way:
 the study loop saves it and pauses again in the same place, and the grade
 box then shows your grade and the flag.
+
+On every 4th grade (M3 concept "Measuring the grader"), an "Is this grade
+right?" section replaces everything under the grade: the feedback section,
+Ask the book and the choice of what's next all wait until you answer it, so
+the grading report's sample has no gaps. Your answer goes to the paused
+session like "Save my grade", and the usual screen comes back.
+
+A second tab, "Grading report", shows the report (``tutor.report``): it's
+built afresh from the database each time you open the tab.
 """
 
 from dataclasses import dataclass
@@ -45,8 +54,10 @@ import gradio as gr
 from langgraph.graph.state import CompiledStateGraph
 
 from tutor.api.session import SessionLost, resume_session, start_session
-from tutor.feedback import FLAG_REASONS
+from tutor.db import connect
+from tutor.feedback import FLAG_REASONS, SAMPLE_EVERY, sample_choices
 from tutor.llm import FreeLimitReached
+from tutor.report import MIN_SAMPLED, Report, build_report
 
 CREDIT = (
     "From [*Dive into Deep Learning*](https://d2l.ai) by Aston Zhang, Zachary C. Lipton, "
@@ -63,6 +74,11 @@ FREE_LIMIT = "Free limit reached: Groq's free tier is used up for now. Try again
 SESSION_LOST = (
     "This session was lost when the server restarted. "
     "Type a topic or press You choose to start a new one."
+)
+SAMPLE_PROMPT = (
+    f"**Is this grade right?** 1 grade in every {SAMPLE_EVERY} is checked like this, to measure "
+    "how often the tutor grades the way you would (see the Grading report tab). "
+    "Pick the grade you'd give to go on."
 )
 
 
@@ -98,6 +114,10 @@ class Screen:
             a list, so the frozen Screen stays a fixed value.
         grade_label: The grade picker's title: "Grade is wrong? Your
             grade" after a grade, "Give your grade" when it wasn't supported.
+        sample_choices: The answers to "Is this grade right?" as
+            ``(label, verdict)`` pairs, or ``None`` to hide that section
+            (the grade isn't in the sample, or you've answered). While it's
+            shown, ``choosing`` is False, so the rest waits.
     """
 
     session_id: str | None
@@ -112,6 +132,7 @@ class Screen:
     book_answer: str | None = None
     grade_choices: tuple[str, ...] | None = None
     grade_label: str = ""
+    sample_choices: tuple[tuple[str, str], ...] | None = None
 
 
 def result_markdown(shown: dict) -> str:
@@ -221,6 +242,9 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
     book_answer = note.get("book_answer")
     # Feedback only after a grade: not_covered has no attempt or question.
     has_grade = shown["kind"] in ("graded", "no_support")
+    # The sample's ask (M3 concept "Measuring the grader"): only ever on a
+    # "graded" turn, so shown["verdict"] is there to label the choices.
+    asking = has_grade and shown["ask_agreement"]
     return Screen(
         session_id,
         question=question or None,
@@ -237,7 +261,58 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         )
         if has_grade
         else "",
+        sample_choices=tuple(sample_choices(shown["verdict"])) if asking else None,
+        # While the sample's ask is pending, nothing else is offered.
+        choosing=not asking,
     )
+
+
+def report_markdown(report: Report) -> str:
+    """Write the grading report as Markdown: the agreement, the grade table and the flags.
+
+    Args:
+        report: What ``build_report()`` built.
+
+    Returns:
+        The agreement and the grade table (rows: the tutor's verdict;
+        columns: yours), or how many sampled grades there are so far; the
+        grades you corrected on your own; then the flags, as a share of the
+        asked questions and a table by reason.
+    """
+    lines = ["## Grading report", ""]
+    if report.agreement is None or report.grade_table is None:
+        # Below MIN_SAMPLED: say how far along the sample is, and roughly how
+        # many graded answers it takes to get there (1 in SAMPLE_EVERY is asked).
+        more = (MIN_SAMPLED - report.sampled) * SAMPLE_EVERY
+        lines.append(
+            f"**Agreement:** {report.sampled} of {MIN_SAMPLED} sampled grades so far. "
+            f"The agreement and the grade table show from {MIN_SAMPLED} on "
+            f"(about {more} more graded answers)."
+        )
+    else:
+        agreed = sum(report.grade_table[verdict][verdict] for verdict in report.grade_table)
+        # ":.0%" formats 0.8 as "80%": a percentage with no decimals.
+        lines.append(
+            f"**Agreement: {report.agreement:.0%}** ({agreed} of {report.sampled} sampled grades)"
+        )
+        lines += ["", "Rows: the tutor's grade. Columns: yours.", ""]
+        # A Markdown table: a header row, a row of dashes, then one row each.
+        verdicts = list(report.grade_table)
+        lines.append("| Tutor ↓ / You → | " + " | ".join(verdicts) + " |")
+        lines.append("|---" * (len(verdicts) + 1) + "|")
+        for tutor_verdict, row in report.grade_table.items():
+            cells = " | ".join(str(row[verdict]) for verdict in verdicts)
+            lines.append(f"| **{tutor_verdict}** | {cells} |")
+    lines += ["", f"Grades you corrected outside the sample: {report.own_corrections}", ""]
+    share = report.flagged_share
+    share_text = f" ({share:.0%})" if share is not None else ""
+    lines.append(
+        f"**Flags:** {report.questions_flagged} of {report.questions_asked} "
+        f"asked questions{share_text}"
+    )
+    lines += ["", "| Reason | Questions |", "|---|---|"]
+    lines += [f"| {label} | {count} |" for label, count in report.flags_by_reason.items()]
+    return "\n".join(lines)
 
 
 def on_study(
@@ -390,6 +465,28 @@ def on_stop(graph: CompiledStateGraph, db_path: Path, session_id: str) -> Screen
     return Screen(None, status=SESSION_ENDED)
 
 
+def on_report(db_path: Path) -> str:
+    """Opening the Grading report tab: build the report from the database, as Markdown.
+
+    It opens its own connection, like every click (see "A connection per
+    call" in ``session.py``), and reads only, so it never touches a paused
+    session.
+
+    Args:
+        db_path: The tutor's database file.
+
+    Returns:
+        The report, written by ``report_markdown()``.
+    """
+    conn = connect(db_path)
+    try:
+        return report_markdown(build_report(conn))
+    finally:
+        # finally runs whether build_report() returned or raised, so the
+        # connection is always closed.
+        conn.close()
+
+
 def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
     """Build the study page: lay out its boxes, and connect each button to its handler.
 
@@ -409,59 +506,78 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         # here the session id. Two tabs are two separate sessions.
         session_state = gr.State(None)
         gr.Markdown("# Study Tutor")
-        status_text = gr.Markdown(visible=False)
+        # Two tabs: "Study", and "Grading report" (M3 concept "Measuring the
+        # grader"). Each component created inside a "with gr.Tab(...)" block
+        # belongs to that tab, and the page shows one tab at a time. The
+        # boxes keep working while their tab is hidden.
+        with gr.Tab("Study"):
+            status_text = gr.Markdown(visible=False)
 
-        # The question, the answer box and Submit. visible=False hides a part
-        # until render() shows it.
-        with gr.Column(visible=False) as question_area:
-            gr.Markdown("### Question")
-            question_text = gr.Markdown()
-            answer_box = gr.Textbox(label="Your answer", lines=4)
-            submit_button = gr.Button("Submit", variant="primary")
+            # The question, the answer box and Submit. visible=False hides a part
+            # until render() shows it.
+            with gr.Column(visible=False) as question_area:
+                gr.Markdown("### Question")
+                question_text = gr.Markdown()
+                answer_box = gr.Textbox(label="Your answer", lines=4)
+                submit_button = gr.Button("Submit", variant="primary")
 
-        # The grade (or the message shown instead of one).
-        result_text = gr.Markdown(visible=False)
+            # The grade (or the message shown instead of one).
+            result_text = gr.Markdown(visible=False)
 
-        # The passage, in a read-only text box: it shows the text exactly as
-        # stored, where Markdown would turn a stray "*" or "_" into formatting.
-        with gr.Column(visible=False) as passage_area:
-            passage_box = gr.Textbox(label="The passage", lines=10, interactive=False)
-            gr.Markdown(CREDIT)
+            # The passage, in a read-only text box: it shows the text exactly as
+            # stored, where Markdown would turn a stray "*" or "_" into formatting.
+            with gr.Column(visible=False) as passage_area:
+                passage_box = gr.Textbox(label="The passage", lines=10, interactive=False)
+                gr.Markdown(CREDIT)
 
-        # Your feedback (M3): your grade, and a flag with its reason and note.
-        # A gr.Accordion is a section that opens and closes on a click; it
-        # starts closed, so it stays out of the way until you need it. A
-        # gr.Radio is a list of round buttons, one choice at a time. Its
-        # choices can be (label, value) pairs: you see the label, and the
-        # handler receives the value (here the flag reason's saved id).
-        with gr.Accordion("Your feedback", open=False, visible=False) as feedback_area:
-            grade_radio = gr.Radio(label="Grade is wrong? Your grade", choices=[])
-            grade_button = gr.Button("Save my grade")
-            flag_radio = gr.Radio(
-                label="Flag this question",
-                choices=[(label, reason) for reason, label in FLAG_REASONS.items()],
-            )
-            flag_note = gr.Textbox(label="Note (optional)")
-            flag_button = gr.Button("Flag")
+            # "Is this grade right?" (M3 concept "Measuring the grader"): shown
+            # on a grade in the fixed sample, under the passage, so you can
+            # read the passage before you answer. The radio's choices are
+            # (label, verdict) pairs, filled in by render().
+            with gr.Column(visible=False) as sample_area:
+                gr.Markdown(SAMPLE_PROMPT)
+                sample_radio = gr.Radio(label="The grade you'd give", choices=[])
+                sample_button = gr.Button("Send my answer", variant="primary")
 
-        # Ask the book: the answer to your last question, and the box to ask
-        # one. Shown only during a session, at the pause after a turn.
-        book_answer_text = gr.Markdown(visible=False)
-        with gr.Column(visible=False) as ask_area:
-            book_question_box = gr.Textbox(
-                label="Ask the book",
-                placeholder="e.g. How is tagging different from classification?",
-            )
-            ask_button = gr.Button("Ask")
+            # Your feedback (M3): your grade, and a flag with its reason and note.
+            # A gr.Accordion is a section that opens and closes on a click; it
+            # starts closed, so it stays out of the way until you need it. A
+            # gr.Radio is a list of round buttons, one choice at a time. Its
+            # choices can be (label, value) pairs: you see the label, and the
+            # handler receives the value (here the flag reason's saved id).
+            with gr.Accordion("Your feedback", open=False, visible=False) as feedback_area:
+                grade_radio = gr.Radio(label="Grade is wrong? Your grade", choices=[])
+                grade_button = gr.Button("Save my grade")
+                flag_radio = gr.Radio(
+                    label="Flag this question",
+                    choices=[(label, reason) for reason, label in FLAG_REASONS.items()],
+                )
+                flag_note = gr.Textbox(label="Note (optional)")
+                flag_button = gr.Button("Flag")
 
-        # What to study: the same choice at the start and after every turn.
-        with gr.Column() as choice_area:
-            choice_prompt = gr.Markdown(START_PROMPT)
-            topic_box = gr.Textbox(label="Topic", placeholder="e.g. gradient descent")
-            with gr.Row():
-                study_button = gr.Button("Study this topic", variant="primary")
-                you_choose_button = gr.Button("You choose")
-                stop_button = gr.Button("Stop", visible=False)
+            # Ask the book: the answer to your last question, and the box to ask
+            # one. Shown only during a session, at the pause after a turn.
+            book_answer_text = gr.Markdown(visible=False)
+            with gr.Column(visible=False) as ask_area:
+                book_question_box = gr.Textbox(
+                    label="Ask the book",
+                    placeholder="e.g. How is tagging different from classification?",
+                )
+                ask_button = gr.Button("Ask")
+
+            # What to study: the same choice at the start and after every turn.
+            with gr.Column() as choice_area:
+                choice_prompt = gr.Markdown(START_PROMPT)
+                topic_box = gr.Textbox(label="Topic", placeholder="e.g. gradient descent")
+                with gr.Row():
+                    study_button = gr.Button("Study this topic", variant="primary")
+                    you_choose_button = gr.Button("You choose")
+                    stop_button = gr.Button("Stop", visible=False)
+
+        # The grading report: one Markdown box, filled each time the tab is
+        # opened (report_tab.select below), so it always reflects what's saved.
+        with gr.Tab("Grading report") as report_tab:
+            report_text = gr.Markdown("Open this tab to see the report.")
 
         # Every box a click can change. A handler returns a dict keyed by these
         # components, and Gradio updates only the boxes in that dict.
@@ -475,6 +591,8 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             result_text,
             passage_area,
             passage_box,
+            sample_area,
+            sample_radio,
             feedback_area,
             grade_radio,
             flag_radio,
@@ -511,6 +629,10 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 ),
                 passage_area: gr.update(visible=screen.passage is not None),
                 passage_box: gr.update(value=screen.passage or "", label=screen.passage_label),
+                sample_area: gr.update(visible=screen.sample_choices is not None),
+                # list(...) turns the tuple of pairs into the list Gradio expects;
+                # value=None so no answer is picked in advance.
+                sample_radio: gr.update(choices=list(screen.sample_choices or ()), value=None),
                 feedback_area: gr.update(
                     visible=screen.grade_choices is not None and screen.choosing
                 ),
@@ -596,6 +718,23 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 on_feedback(graph, db_path, session_id, question, answer, {"grade": grade})
             )
 
+        def send_sample(session_id: str, question: str, answer: str, verdict: str | None) -> dict:
+            """Send my answer: refuse when nothing is picked, else save it.
+
+            It travels like "Save my grade": the study loop knows the grade
+            is in the sample, and saves it as a sampled mark.
+            """
+            if verdict is None:
+                gr.Warning("Pick the grade you'd give first.")
+                return {sample_radio: gr.update()}
+            return render(
+                on_feedback(graph, db_path, session_id, question, answer, {"grade": verdict})
+            )
+
+        def show_report() -> str:
+            """Opening the Grading report tab: build the report afresh."""
+            return on_report(db_path)
+
         def flag(
             session_id: str, question: str, answer: str, reason: str | None, note: str
         ) -> dict:
@@ -635,6 +774,13 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             inputs=[session_state, question_text, answer_box, flag_radio, flag_note],
             outputs=everything,
         )
+        sample_button.click(
+            send_sample,
+            inputs=[session_state, question_text, answer_box, sample_radio],
+            outputs=everything,
+        )
+        # .select fires when the tab is clicked open.
+        report_tab.select(show_report, outputs=report_text)
         # The same two steps for Ask: grey it out at once, then ask the book.
         ask_button.click(lock_ask, outputs=[book_question_box, ask_button], queue=False).then(
             ask_book,

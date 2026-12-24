@@ -19,8 +19,16 @@ from tutor.db import (
     save_chapter,
     save_questions,
 )
-from tutor.feedback import FLAG_REASONS, VERDICTS, correct_grade, flag_question, grade_choices
-from tutor.grading import Grade
+from tutor.feedback import (
+    FLAG_REASONS,
+    VERDICTS,
+    correct_grade,
+    flag_question,
+    grade_choices,
+    is_sampled,
+    sample_choices,
+)
+from tutor.grading import Grade, GradedAnswer
 from tutor.ingest.pdf import Paragraph, Topic
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="partly correct")
@@ -119,3 +127,83 @@ def test_a_reason_that_isnt_one_of_the_four_fails_loudly() -> None:
     with pytest.raises(ValueError, match="isn't a flag reason"):
         flag_question(conn, question_id, "boring", None)
     assert get_flag(conn, question_id) is None
+
+
+# --- The fixed sample (M3 concept "Measuring the grader") ------------------------------
+
+
+def more_attempts(
+    conn: sqlite3.Connection, question_id: int, supported: list[bool]
+) -> list[GradedAnswer]:
+    """Save more attempts at the question, and the GradedAnswer each would hand back.
+
+    Args:
+        conn: The database from ``one_attempt()``.
+        question_id: Its question.
+        supported: Whether each new attempt's quotes checked out, in order.
+
+    Returns:
+        One fresh (not reused) ``GradedAnswer`` per new attempt.
+    """
+    results = []
+    for number, ok in enumerate(supported):
+        answer = f"answer {number}"
+        attempt_id = save_attempt(conn, question_id, None, answer, answer, GRADE, ok, "v", "m", "s")
+        results.append(GradedAnswer(attempt_id, GRADE, supported=ok, reused=False))
+    return results
+
+
+def test_every_4th_supported_grade_is_sampled() -> None:
+    """one_attempt() saved the 1st; of the next 7, the 4th and 8th supported grades are sampled."""
+    conn, question_id, _attempt_id = one_attempt()
+    results = more_attempts(conn, question_id, [True] * 7)
+    # results[0] is the 2nd supported attempt, so results[2] is the 4th.
+    assert [is_sampled(conn, result) for result in results] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+        True,
+    ]
+
+
+def test_an_unsupported_grade_is_never_sampled_and_isnt_counted() -> None:
+    """2nd, 3rd, then an unsupported one (not sampled, not counted), then the 4th: sampled."""
+    conn, question_id, _attempt_id = one_attempt()
+    results = more_attempts(conn, question_id, [True, True, False, True])
+    assert [is_sampled(conn, result) for result in results] == [False, False, False, True]
+
+
+def test_a_reused_grade_is_never_sampled() -> None:
+    """The 4th supported attempt, shown again for a repeated answer: not asked a second time."""
+    conn, question_id, _attempt_id = one_attempt()
+    fourth = more_attempts(conn, question_id, [True, True, True])[-1]
+    assert is_sampled(conn, fourth)
+    reused = GradedAnswer(fourth.attempt_id, GRADE, supported=True, reused=True)
+    assert not is_sampled(conn, reused)
+
+
+def test_the_samples_choices_say_yes_on_the_tutors_verdict() -> None:
+    """One choice per verdict, in order; the tutor's own one means you agree."""
+    assert sample_choices("partly correct") == [
+        ("No: it's correct", "correct"),
+        ("Yes: partly correct is right", "partly correct"),
+        ("No: it's incorrect", "incorrect"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "agrees", "yours"),
+    [("partly correct", 1, None), ("incorrect", 0, "incorrect")],
+    ids=["yes", "no"],
+)
+def test_an_answer_to_the_sample_is_saved_as_sampled(
+    verdict: str, agrees: int, yours: str | None
+) -> None:
+    """Yes → an agreeing sampled mark; No → your verdict, sampled."""
+    conn, _question_id, attempt_id = one_attempt()
+    correct_grade(conn, attempt_id, verdict, sampled=True)
+    mark = get_mark(conn, attempt_id)
+    assert (mark["agrees"], mark["your_verdict"], mark["sampled"]) == (agrees, yours, 1)

@@ -90,6 +90,9 @@ class State(TypedDict):
     # M3 concept "Capturing your feedback". One of:
     #   {"grade": "partly correct"}                        "Grade is wrong"
     #   {"flag": {"reason": "ambiguous", "note": "…"}}     "Flag"
+    # On a grade in the grading report's fixed sample (M3 concept "Measuring
+    # the grader"), the first {"grade": ...} is your answer to "Is this grade
+    # right?" instead, and save_feedback saves it as a sampled mark.
     feedback: dict | None
 
 
