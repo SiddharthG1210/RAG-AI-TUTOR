@@ -115,7 +115,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
 
 <div class="wrap">
   <header>
-    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/grading-report, 24 December 2026 (measuring the grader)</p>
+    <p class="eyebrow">RAG-AI-TUTOR · the code on test/check-m3, 26 December 2026 (checking M3’s “Done when” list)</p>
     <h1>Study Tutor <span class="mark">Code Tree</span></h1>
     <p class="lede">Every file and every function, in plain words. Start with the chains to see which functions call which, then look anything up in the tree.</p>
     <div class="tools">
@@ -144,7 +144,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
     <p class="nomatch" id="nomatch" hidden>Nothing matches that word.</p>
   </section>
 
-  <footer>Drawn from the code on <code>feat/grading-report</code>, 24 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
+  <footer>Drawn from the code on <code>test/check-m3</code>, 26 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
 </div>
 
 <script>
@@ -651,6 +651,21 @@ const TREE = [
       { name: "report.py", what: "Prints the grading report in the terminal: the same report as the page’s Grading report tab. Only reads; no LLM calls.", items: [
         { kind: "fn", sig: "main()", say: "Checks the database is there, builds the report and prints it." },
         { kind: "fn", sig: "print_report(report)", say: "Prints the agreement and the grade table lined up in columns (or how many sampled grades so far), your own corrections, and the flags by reason." },
+        { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
+      ]},
+      { name: "check_m3.py", what: "Checks M3’s “Done when” list on a copy of the database, printing PASS, FAIL or NOT BUILT YET for each goal.", items: [
+        { kind: "fn", sig: "main()", say: "Copies the database, runs the five goals in order, prints each result, and exits with 1 unless they all pass." },
+        { kind: "fn", sig: "check_correction(conn)", say: "Corrects a graded answer, sends the same answer again, and expects your verdict back with no LLM call." },
+        { kind: "fn", sig: "check_flag(conn)", say: "Flags a passage’s next question, resets its “used” marks, and expects the passage’s other questions back but never the flagged one." },
+        { kind: "fn", sig: "check_report(conn)", say: "Tops the copy up to 10 sampled grades and checks the report built from them; also says how many the real database has." },
+        { kind: "fn", sig: "check_regression_set()", say: "Counts the test answers in regrade.py’s set: at least 15 are needed." },
+        { kind: "fn", sig: "check_multiple_choice(conn)", say: "A stub that says NOT BUILT YET, until the concept “Multiple-choice questions” fills it in." },
+        { kind: "fn", sig: "report_problems(report)", say: "Lists what’s wrong with a report: its agreement, its 9 table cells, its 4 flag reasons, or the page’s text." },
+        { kind: "fn", sig: "top_up_samples(conn, needed)", say: "Turns more attempts into sampled grades, real ones first, with every other one disagreeing with the tutor." },
+        { kind: "fn", sig: "add_made_up_attempts(conn, count)", say: "Saves made-up graded answers in the copy, when it has too few real ones." },
+        { kind: "fn", sig: "newest_supported_attempt(conn)", say: "Finds the newest attempt whose grade’s quotes checked out." },
+        { kind: "fn", sig: "count_llm_calls(conn)", say: "Counts the token log’s rows, to prove a step made no LLM call." },
+        { kind: "fn", sig: "print_result(goal, result)", say: "Prints one goal’s status, with what was seen under it." },
         { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
       ]}
     ]
