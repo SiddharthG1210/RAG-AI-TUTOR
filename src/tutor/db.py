@@ -897,6 +897,22 @@ def get_attempt(conn: sqlite3.Connection, attempt_id: int) -> sqlite3.Row:
     return row
 
 
+def attempt_question_type(conn: sqlite3.Connection, attempt_id: int) -> str:
+    """Say whether an attempt answered a typed question or a multiple-choice one.
+
+    Args:
+        conn: An open connection.
+        attempt_id: The attempt.
+
+    Returns:
+        ``"typed"`` or ``"mc"``: the type of its question.
+
+    Raises:
+        ValueError: If no attempt has that id.
+    """
+    return get_question(conn, get_attempt(conn, attempt_id)["question_id"])["type"]
+
+
 def save_mark(
     conn: sqlite3.Connection, attempt_id: int, your_verdict: str | None, sampled: bool = False
 ) -> None:
@@ -1034,32 +1050,41 @@ def get_flag(conn: sqlite3.Connection, question_id: int) -> sqlite3.Row | None:
 
 
 def supported_attempt_number(conn: sqlite3.Connection, attempt_id: int) -> int:
-    """Return where a supported attempt falls among all supported attempts: 1st, 2nd, 3rd and on.
+    """Return a supported typed attempt's place among all of them: 1st, 2nd, 3rd and on.
 
     ``tutor.feedback.is_sampled()`` asks "Is this grade right?" when this
     number is a multiple of 4. Counting rows of the attempts table, instead
     of keeping a counter somewhere, means the count needs no table of its
     own and is the same after a server restart.
 
+    Multiple-choice attempts aren't counted (M3 concept "Multiple-choice
+    questions"): code graded them, and the sample measures the LLM grader.
+
     Args:
         conn: An open connection.
-        attempt_id: A supported attempt (its quotes checked out).
+        attempt_id: A supported attempt (its quotes checked out) at a typed question.
 
     Returns:
-        How many supported attempts have an id up to and including this one.
+        How many supported typed attempts have an id up to and including this one.
         Ids only grow, so that's this attempt's place in the order they were
         saved.
 
     Raises:
-        ValueError: If no attempt has that id, or its quotes didn't check out
-            (an unsupported grade has no place in the count).
+        ValueError: If no attempt has that id, its quotes didn't check out
+            (an unsupported grade has no place in the count), or it's a
+            multiple-choice one.
     """
     # get_attempt() raises ValueError for an id that matches nothing.
     if not get_attempt(conn, attempt_id)["supported"]:
         raise ValueError(f"Attempt {attempt_id} isn't supported, so it isn't counted.")
+    if attempt_question_type(conn, attempt_id) != "typed":
+        raise ValueError(f"Attempt {attempt_id} is multiple choice, so it isn't counted.")
     # COUNT(*) counts the rows the WHERE keeps; fetchone()[0] is that number.
+    # The JOIN puts each attempt next to its question, which holds the type.
     return conn.execute(
-        "SELECT COUNT(*) FROM attempts WHERE supported = 1 AND id <= ?", (attempt_id,)
+        "SELECT COUNT(*) FROM attempts JOIN questions ON questions.id = attempts.question_id "
+        "WHERE questions.type = 'typed' AND attempts.supported = 1 AND attempts.id <= ?",
+        (attempt_id,),
     ).fetchone()[0]
 
 

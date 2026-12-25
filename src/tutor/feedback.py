@@ -30,6 +30,12 @@ the grading report (``tutor.report``) reads only those marks. The sample is
 fixed because it's chosen before you've said anything about the grade: it
 can't lean towards the grades you'd want to correct.
 
+**Multiple choice** (M3 concept "Multiple-choice questions"). Code grades a
+pick by comparing it with the stored right option, so there's no judgement
+of the LLM's to measure or correct: those grades are never sampled, and
+"Grade is wrong" doesn't apply. If the stored option is itself wrong, the
+*question* is bad, and a flag says so.
+
 This module only checks what it's given and saves it; it has no LLM call.
 The study loop's ``save_feedback`` step calls it, and its ``show`` step
 calls ``is_sampled()``.
@@ -38,7 +44,13 @@ calls ``is_sampled()``.
 import sqlite3
 from typing import get_args
 
-from tutor.db import get_attempt, save_flag, save_mark, supported_attempt_number
+from tutor.db import (
+    attempt_question_type,
+    get_attempt,
+    save_flag,
+    save_mark,
+    supported_attempt_number,
+)
 from tutor.grading import GradedAnswer, Verdict
 
 SAMPLE_EVERY = 4
@@ -92,6 +104,8 @@ def is_sampled(conn: sqlite3.Connection, result: GradedAnswer) -> bool:
       twice), so it already had its chance to be sampled.
     - An unsupported grade isn't shown ("I couldn't find support for this
       grade"), so there's no tutor verdict to agree or disagree with.
+    - A multiple-choice grade is a comparison made by code, so it says
+      nothing about the LLM grader.
 
     The rest are counted in the order they were saved, and the 4th, 8th,
     12th … are sampled. The rule never looks at the grade itself, which is
@@ -109,6 +123,8 @@ def is_sampled(conn: sqlite3.Connection, result: GradedAnswer) -> bool:
             attempt isn't in the attempts table as one.
     """
     if result.reused or not result.supported:
+        return False
+    if attempt_question_type(conn, result.attempt_id) != "typed":
         return False
     # "%" is the remainder after dividing: 8 % 4 == 0, so the 8th is sampled.
     return supported_attempt_number(conn, result.attempt_id) % SAMPLE_EVERY == 0
@@ -160,11 +176,14 @@ def correct_grade(
         tutor's own verdict (so the tutor's grade counts).
 
     Raises:
-        ValueError: If ``verdict`` isn't one of the three, or no attempt has
-            that id.
+        ValueError: If ``verdict`` isn't one of the three, no attempt has
+            that id, or the attempt is multiple choice. The page and the
+            terminal never offer it there.
     """
     if verdict not in VERDICTS:
         raise ValueError(f"{verdict!r} isn't a verdict; expected one of {VERDICTS}.")
+    if attempt_question_type(conn, attempt_id) != "typed":
+        raise ValueError("A multiple-choice grade can't be corrected: flag the question instead.")
     attempt = get_attempt(conn, attempt_id)
     # The tutor's verdict only counts if its quotes checked out; an
     # unsupported grade was never shown, so there's nothing to agree with.
