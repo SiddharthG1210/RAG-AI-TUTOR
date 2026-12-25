@@ -314,7 +314,7 @@ src/tutor/
   scheduling.py (M4) · mistakes.py, patterns.py (M5)
   graph/           state.py, nodes.py, build.py (M1; grows each milestone) · agent.py (M2)
   api/             main.py, session.py, ui.py (M1) · progress page (M6) · demo.py (M7)
-scripts/           ingest.py, check_retrieval.py, check_questions.py, regrade.py, study.py (M1) · ask.py, check_ask.py (M2) · report.py (M3)
+scripts/           ingest.py, check_retrieval.py, check_questions.py, regrade.py, study.py (M1) · ask.py, check_ask.py (M2) · list_skipped.py, report.py, check_m3.py (M3)
 tests/             one test file per core function
 data/              (ignored by git) the PDF, tutor.db, checkpoints.db, the downloaded embedding model
 scratch/           (ignored by git) first_loop.py, the rough first version (M1 concept 0)
@@ -395,8 +395,11 @@ After a grade, you can ask a question of your own. An agent answers it from the 
 |---|---|---|---|---|
 | 1 | Capturing your feedback | feat/marks-flags | Claude writes it all | "Grade is wrong" with the grade picker, "Flag" with the 4 reasons, the marks and flags tables. Flagged questions leave the pool. Your grade feeds the same-answer check |
 | 2 | Measuring the grader | feat/grading-report | The agreement calculation: the share of sampled grades you agreed with, and a table of the tutor's grade vs. yours | Asking you to agree or disagree on every 4th grade: a fixed sample, because counting only the grades you chose to correct would skew the agreement. The report page: agreement, the grade table, flags by reason, the share of questions flagged |
-| 3 | Multiple-choice questions | feat/multiple-choice | The MC prompt and schema: question, 4 options, the correct one, why each wrong option is wrong, a quote | Grading MC in code, an MC pool per passage, the typed/MC/mixed choice, the options UI |
+| 3 | Multiple-choice questions | feat/multiple-choice | The MC prompt and schema: question, 4 options, the correct one, why each wrong option is wrong, a quote | Grading MC in code, an MC pool per passage, the typed/MC/mixed choice, the options UI, and the multiple-choice goal in `scripts/check_m3.py` |
 | 4 | Growing the regression set | test/grading-regression | About 10 more answers, picked from grades you disagreed with, and the grade each should get | Adding them to the set that `scripts/regrade.py` runs |
+| 5 | Checking M3's "Done when" list | test/check-m3 | Claude writes it all | `scripts/check_m3.py`: runs each goal below on a copy of the database and prints PASS or FAIL for each, so one command says whether M3 is done before the release is tagged (see "How M3 is checked") |
+
+Concept 4 needs about 10 grades you disagreed with, so it comes after enough studying: at 1 sampled grade in 4, that's roughly 40 graded answers, plus the grades you correct on your own. Concept 5 can be built before concepts 3 and 4: their goals report "not built yet" until they land.
 
 **Done when:**
 - Correcting a grade changes what the same answer gets next time.
@@ -404,6 +407,14 @@ After a grade, you can ask a question of your own. An agent answers it from the 
 - After 10 sampled grades, the report shows the agreement, the grade table and flags by reason.
 - The regression set holds about 15 answers, and `scripts/regrade.py` reports no unexpected changes.
 - 10 MC questions pass the quote check, and answering them makes zero LLM calls (according to the token log).
+
+**How M3 is checked** (`scripts/check_m3.py`, concept 5). Like M2's `scripts/check_ask.py`, it works on a temporary copy of `data/tutor.db` and deletes it at the end, so the real database gains no attempts, marks, flags or token-log rows. It prints PASS, FAIL or NOT BUILT YET for each goal:
+- **Correcting a grade:** takes the copy's newest supported attempt (or grades one fresh answer if the copy has none, at 1 real LLM call), saves a different verdict with `correct_grade()`, then sends the same answer to `grade_answer()` again. PASS if it comes back reused, carrying your verdict, and the token log gains no row.
+- **A flagged question:** takes a passage's next unused question, flags it with `flag_question()`, then marks every question of that passage unused again. PASS if `next_unused_question()` never hands back the flagged one, even with its "used" mark reset.
+- **The report after 10 sampled grades:** tops the copy up to 10 sampled marks, on its own supported attempts first and then on made-up attempts that exist only in the copy, and builds the report. PASS if the agreement is a number from 0 to 1, the grade table's 9 cells add up to the sampled grades, all 4 flag reasons are listed (zeros included), and `report_markdown()` shows all three. It also prints how many sampled grades the real database has so far, out of 10.
+- **The regression set:** counts the answers in the set `scripts/regrade.py` runs. PASS at 15 or more, so it reports FAIL until concept 4 lands. Re-grading the set (`scripts/regrade.py`, real LLM calls) stays a separate step before the release, because this script makes no grading calls of its own.
+- **Multiple choice:** NOT BUILT YET until concept 3 lands. That concept adds the check: 10 MC questions written on the copy pass the quote check, and answering them adds no row to the token log. Concept 3 states how many real LLM calls writing them takes.
+- **Cost and exit code:** before multiple choice, at most 1 real LLM call (none when the copy already has a supported attempt). The exit code is 1 while any goal fails or isn't built yet, so M3 is done when it exits with 0 and `scripts/regrade.py` shows no unexpected changes.
 
 ### M4 (v0.4.0): reviews come back when due
 | # | Concept | Branch | You write | Claude writes |
