@@ -29,12 +29,20 @@ from tutor.api.ui import (
     result_markdown,
     screen_after,
 )
-from tutor.db import connect, list_passages, save_attempt, save_chapter, save_questions
+from tutor.db import (
+    connect,
+    list_passages,
+    save_attempt,
+    save_chapter,
+    save_mc_questions,
+    save_questions,
+)
 from tutor.grading import Grade, GradedAnswer
 from tutor.graph import nodes
 from tutor.graph.build import build_graph
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import FreeLimitReached
+from tutor.mc import Option, PoolQuestion
 from tutor.report import Report
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="correct")
@@ -375,3 +383,53 @@ def test_opening_the_report_tab_builds_it_from_the_database(tmp_path: Path) -> N
     text = on_report(make_db(tmp_path))
     assert text.startswith("## Grading report")
     assert "0 of 10 sampled grades so far" in text
+
+
+# --- Multiple choice (M3 concept "Multiple-choice questions") ---------------------------
+
+
+def test_a_multiple_choice_session_click_by_click(tmp_path: Path) -> None:
+    """The options show unanswered, then explained with your pick; a flag keeps them there."""
+    graph, path = build_graph(), make_db(tmp_path)
+    conn = connect(path)
+    options = [
+        Option(text="No data", why_wrong="They learn from data."),
+        Option(text="Easier to optimize", why_wrong=None),
+        Option(text="Never wrong", why_wrong="They can be."),
+        Option(text="Firm", why_wrong="They aren't."),
+    ]
+    question = PoolQuestion("Why probabilities?", options, 1, "much easier")
+    save_mc_questions(conn, list_passages(conn)[0]["id"], [question], "v")
+    conn.close()
+    texts = tuple(option.text for option in options)
+
+    asking = on_study(graph, path, None, None, "mc")
+    assert (asking.question, asking.options) == ("Why probabilities?", texts)
+    assert (asking.answering, asking.picked) == (True, None)
+
+    # 0 is the first option: a real pick, though Python counts 0 as false.
+    graded = on_submit(graph, path, asking.session_id, asking.question, 0)
+    assert (graded.options, graded.picked, graded.answering) == (texts, 0, False)
+    assert graded.answer == ""
+    assert graded.result == (
+        "**Verdict: incorrect**\n"
+        "\nOptions:\n"
+        "- ❌ No data *(your pick)*: They learn from data.\n"
+        "- ✅ **Easier to optimize**\n"
+        "- ❌ Never wrong: They can be.\n"
+        "- ❌ Firm: They aren't.\n"
+        "\nBased on:\n- much easier"
+    )
+    # The feedback section is there for the flag, with no grades to pick from.
+    assert graded.grade_choices == ()
+
+    flag = {"flag": {"reason": "ambiguous", "note": ""}}
+    flagged = on_feedback(graph, path, graded.session_id, asking.question, "", flag)
+    assert "*Flagged: Ambiguous. It won't be asked again.*" in flagged.result
+    assert (flagged.options, flagged.picked) == (texts, 0)
+
+
+def test_the_answer_type_is_only_read_when_a_session_starts(tmp_path: Path) -> None:
+    """Without one, a session is typed, as before multiple choice."""
+    asking = on_study(build_graph(), make_db(tmp_path), None, None)
+    assert (asking.question, asking.options) == ("Why?", None)
