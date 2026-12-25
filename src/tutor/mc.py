@@ -55,7 +55,10 @@ from tutor.quotes import normalize, quote_in_passage
 
 MC_REASONING = "low"
 """How hard gpt-oss thinks before writing. Its thinking tokens count toward
-the free-tier limits, so it starts at the typed question writer's setting."""
+the free-tier limits. "medium" was tried on the same 4 passages and was worse:
+2 of the 4 passages got no usable answer (at "low", all 4 did with the same
+prompt), more questions only asked for a fact to remember, and each call cost
+more tokens."""
 
 ANSWER_TYPES: dict[str, str] = {
     "typed": "Typed",
