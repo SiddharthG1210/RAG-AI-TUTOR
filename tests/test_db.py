@@ -130,6 +130,46 @@ def test_questions_are_saved_in_their_passages_pool() -> None:
     assert json.loads(row["key_points"]) == ["easier to optimize"]
 
 
+def test_connect_adds_the_new_question_columns_to_an_old_database(tmp_path: Path) -> None:
+    """A database made before multiple choice gains the columns, keeps its rows and reopens."""
+    path = tmp_path / "old.db"
+    # The questions table as it was before M3 concept "Multiple-choice
+    # questions", with one question in it. Plain sqlite3, not connect(),
+    # which would add the new columns straight away. (Foreign keys are off
+    # by default here, so the question needs no real passage.)
+    old = sqlite3.connect(path)
+    old.execute(
+        "CREATE TABLE questions (id INTEGER PRIMARY KEY, "
+        "passage_id INTEGER NOT NULL REFERENCES passages(id), text TEXT NOT NULL, "
+        "key_points TEXT NOT NULL, quote TEXT NOT NULL, prompt_version TEXT NOT NULL, "
+        "used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+    old.execute(
+        "INSERT INTO questions (passage_id, text, key_points, quote, prompt_version, used) "
+        "VALUES (1, 'What is a label?', '[]', 'a label', 'v1', 1)"
+    )
+    old.commit()
+    old.close()
+
+    # Twice: the second time the columns are already there, and adding them
+    # again would raise "duplicate column name".
+    for _ in range(2):
+        conn = connect(path)
+        row = get_question(conn, 1)
+        assert (row["text"], row["used"]) == ("What is a label?", 1)
+        assert (row["type"], row["options"], row["correct_option"]) == ("typed", None, None)
+        # Closed so Windows lets pytest delete the temporary file.
+        conn.close()
+
+
+def test_a_new_database_has_the_question_columns_too() -> None:
+    """A database created from scratch gets the same three columns, each exactly once."""
+    conn = connect(":memory:")
+    names = [row["name"] for row in conn.execute("PRAGMA table_info(questions)")]
+    assert names[-3:] == ["type", "options", "correct_option"]
+    assert len(names) == len(set(names))
+
+
 def three_passages(conn: sqlite3.Connection) -> list[int]:
     """Save three passages of topic 1.3.1.2, each with one unused question.
 

@@ -14,7 +14,10 @@ Tables arrive milestone by milestone (PLAN.md › Data). This module has:
 - **embeddings** (M1 concept "Embeddings and vector search"): each
   passage's vector, written and read by ``tutor.retrieval.store``.
 - **questions** (M1 concept "Structured output (question writing)"): each
-  passage's pool of checked questions, asked one per review.
+  passage's pool of checked questions, asked one per review. From M3
+  concept "Multiple-choice questions", three more columns say whether a
+  question is typed or multiple choice, and hold its options
+  (``QUESTION_COLUMNS_ADDED``).
 - **llm_calls** (same concept): one row per LLM call, with its tokens, to
   keep an eye on the free tier.
 - **attempts** (M1 concept "Grading grounded in the passage"): one row per
@@ -46,6 +49,7 @@ from tutor.ingest.pdf import Paragraph, Topic
 if TYPE_CHECKING:
     from tutor.ask import BookAnswer
     from tutor.grading import Grade
+    from tutor.mc import PoolQuestion
     from tutor.questions import Question
 
 # "CREATE TABLE IF NOT EXISTS" makes the schema safe to run on every
@@ -94,6 +98,8 @@ CREATE TABLE IF NOT EXISTS questions (
     prompt_version TEXT    NOT NULL,
     used           INTEGER NOT NULL DEFAULT 0,  -- 0 = still in the pool, 1 = already asked
     created_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+    -- Three more columns (type, options, correct_option) are added right
+    -- after this script runs: see QUESTION_COLUMNS_ADDED below.
 );
 
 CREATE TABLE IF NOT EXISTS llm_calls (
@@ -189,9 +195,53 @@ CREATE TABLE IF NOT EXISTS flags (
 );
 """
 
+QUESTION_COLUMNS_ADDED = {
+    # 'typed' or 'mc' (multiple choice). SQLite only accepts a NOT NULL column
+    # on a table that already has rows if it has a default to fill them with.
+    # 'typed' is also the true value for every question written before
+    # multiple choice existed.
+    "type": "TEXT NOT NULL DEFAULT 'typed'",
+    # Multiple choice only: the 4 options as one JSON string, with why each
+    # wrong one is wrong. NULL for a typed question.
+    "options": "TEXT",
+    # Multiple choice only: the right option's position in that list, counted
+    # from 0. NULL for a typed question.
+    "correct_option": "INTEGER",
+}
+"""Columns the questions table gained after it first shipped: name → SQL definition.
+
+M3 concept "Multiple-choice questions". They're not in ``SCHEMA``, because
+"CREATE TABLE IF NOT EXISTS" skips a table that exists, so a database made
+before M3 would never get them. ``add_missing_question_columns()`` adds them
+to old and new databases alike, so each column is defined in one place only."""
+
+
+def add_missing_question_columns(conn: sqlite3.Connection) -> None:
+    """Give the questions table any column from ``QUESTION_COLUMNS_ADDED`` it doesn't have yet.
+
+    A change to an existing database's tables is called a migration. Bigger
+    projects use a tool that numbers and records each one (Alembic, for
+    example); with three added columns, checking what's there is enough.
+    ``connect()`` calls this every time, so it must be safe to repeat: once
+    the columns exist, it changes nothing.
+
+    Args:
+        conn: An open connection whose questions table exists.
+    """
+    # "PRAGMA table_info(<table>)" is SQLite's way to describe a table: one
+    # row per column, with the column's name under "name".
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(questions)")}
+    for name, definition in QUESTION_COLUMNS_ADDED.items():
+        if name not in existing:
+            # "ALTER TABLE ... ADD COLUMN" keeps every row and fills the new
+            # column with its default (NULL if it has none). SQL can't take a
+            # column name as a "?" value, so it's pasted into the text; that's
+            # safe here because both parts are constants from this file.
+            conn.execute(f"ALTER TABLE questions ADD COLUMN {name} {definition}")
+
 
 def connect(path: Path | str) -> sqlite3.Connection:
-    """Open the database (creating the file and tables if needed).
+    """Open the database, creating the file, its tables and any newer columns if needed.
 
     Args:
         path: The database file, or ``":memory:"`` for a temporary in-memory
@@ -212,6 +262,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
     # switched on for each connection.
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    add_missing_question_columns(conn)
     return conn
 
 
@@ -504,6 +555,47 @@ def save_questions(
         )
 
 
+def save_mc_questions(
+    conn: sqlite3.Connection,
+    passage_id: int,
+    questions: list["PoolQuestion"],
+    prompt_version: str,
+) -> None:
+    """Add checked multiple-choice questions to a passage's MC pool, all or nothing.
+
+    M3 concept "Multiple-choice questions". They share the questions table
+    with the typed ones, so attempts and flags can point at either kind.
+
+    Args:
+        conn: An open connection.
+        passage_id: The passage they were written from.
+        questions: The questions that passed the checks, options shuffled.
+        prompt_version: The MC-writing prompt's version (from ``load_prompt()``).
+    """
+    rows = [
+        (
+            passage_id,
+            q.question,
+            # Key points are for the LLM that grades typed answers. An MC
+            # question has none, and the column can't be NULL: an empty list.
+            "[]",
+            q.quote,
+            prompt_version,
+            # model_dump() turns each Option into a plain dict, which
+            # json.dumps can write.
+            json.dumps([option.model_dump() for option in q.options]),
+            q.correct_option,
+        )
+        for q in questions
+    ]
+    with conn:
+        conn.executemany(
+            "INSERT INTO questions (passage_id, text, key_points, quote, prompt_version, "
+            "type, options, correct_option) VALUES (?, ?, ?, ?, ?, 'mc', ?, ?)",
+            rows,
+        )
+
+
 def list_questions(conn: sqlite3.Connection, passage_id: int) -> list[sqlite3.Row]:
     """Return every question ever written for a passage, oldest first, used or not.
 
@@ -547,8 +639,10 @@ def get_question(conn: sqlite3.Connection, question_id: int) -> sqlite3.Row:
     return row
 
 
-def next_unused_question(conn: sqlite3.Connection, passage_id: int) -> sqlite3.Row | None:
-    """Return the passage's oldest question that hasn't been asked or flagged, or None.
+def next_unused_question(
+    conn: sqlite3.Connection, passage_id: int, question_type: str = "typed"
+) -> sqlite3.Row | None:
+    """Return the passage's oldest question of one type that hasn't been asked or flagged, or None.
 
     The study loop's ``get_question`` step calls this on every turn, once
     the passage is picked. ``None`` isn't an error: an empty pool is the
@@ -562,21 +656,24 @@ def next_unused_question(conn: sqlite3.Connection, passage_id: int) -> sqlite3.R
     Args:
         conn: An open connection.
         passage_id: The passage picked for this turn.
+        question_type: ``"typed"``, or ``"mc"`` for multiple choice (M3
+            concept "Multiple-choice questions"). Each type is a pool of its
+            own, so one running out never hands you the other.
 
     Returns:
         The question's row, with ``id``, ``passage_id``, ``text``,
         ``key_points`` (a JSON string) and ``quote``: what
-        ``grade_answer()`` needs. ``None`` if every question of the passage
-        is used, or it has none yet.
+        ``grade_answer()`` needs. ``None`` if every question of that type
+        is used, or the passage has none yet.
     """
     # Lowest id first: the order the questions were written in. LIMIT 1
     # keeps only that one. "NOT EXISTS (subquery)" drops a question that has
     # a row in flags, the same way next_new_passage() drops skipped passages.
     return conn.execute(
-        "SELECT * FROM questions WHERE passage_id = ? AND used = 0 "
+        "SELECT * FROM questions WHERE passage_id = ? AND type = ? AND used = 0 "
         "AND NOT EXISTS (SELECT 1 FROM flags WHERE flags.question_id = questions.id) "
         "ORDER BY id LIMIT 1",
-        (passage_id,),
+        (passage_id, question_type),
     ).fetchone()
 
 
