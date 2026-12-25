@@ -16,6 +16,7 @@ import pytest
 from tutor import mc
 from tutor.db import (
     connect,
+    get_attempt,
     list_passages,
     list_questions,
     next_unused_question,
@@ -28,6 +29,7 @@ from tutor.mc import (
     MCQuestion,
     MCQuestionSet,
     WrongOption,
+    grade_pick,
     options_are_usable,
     shuffle_options,
     write_mc_questions,
@@ -210,3 +212,58 @@ def test_the_schema_asks_for_the_quote_first() -> None:
         "answer",
         "wrong_options",
     ]
+
+
+def a_saved_mc_question(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Row:
+    """Write a pool with the fake LLM and return its first question's row.
+
+    Args:
+        conn: The database.
+        monkeypatch: pytest's fixture.
+
+    Returns:
+        The row, with ``type`` ``'mc'``.
+    """
+    use(monkeypatch, [an_mc_question()] * 3)
+    passage = list_passages(conn)[0]
+    write_mc_questions(conn, passage)
+    return next_unused_question(conn, passage["id"], "mc")
+
+
+def test_every_pick_is_graded_and_saved_without_an_llm_call(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The right option is correct, the other 3 are incorrect with their own reason."""
+    question = a_saved_mc_question(conn, monkeypatch)
+    # From here on, any LLM call fails the test.
+    monkeypatch.setattr(mc, "complete_structured", lambda *_, **__: pytest.fail("no LLM call"))
+
+    for pick, option in enumerate(json.loads(question["options"])):
+        result = grade_pick(conn, question, pick, "s1")
+        is_right = pick == question["correct_option"]
+        assert result.final_verdict == ("correct" if is_right else "incorrect")
+        assert result.grade.wrong == ([] if is_right else [option["why_wrong"]])
+        assert result.grade.quotes == [REAL_QUOTE]
+        assert (result.supported, result.reused) == (True, False)
+        saved = get_attempt(conn, result.attempt_id)
+        assert (saved["answer"], saved["session_id"]) == (option["text"], "s1")
+        assert (saved["verdict"], saved["model"]) == (result.grade.verdict, "code")
+
+
+@pytest.mark.parametrize("pick", [-1, 4])
+def test_a_pick_that_isnt_an_option_fails_loudly(
+    pick: int, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python would read options[-1] as the last option, so the range is checked first."""
+    question = a_saved_mc_question(conn, monkeypatch)
+    with pytest.raises(ValueError, match="isn't an option"):
+        grade_pick(conn, question, pick)
+
+
+def test_a_typed_question_cant_be_graded_as_a_pick(conn: sqlite3.Connection) -> None:
+    """A typed question has no options to pick from."""
+    passage_id = list_passages(conn)[0]["id"]
+    typed = Question(question="What is hard?", key_points=["a point"], quote=REAL_QUOTE)
+    save_questions(conn, passage_id, [typed], "v")
+    with pytest.raises(ValueError, match="isn't multiple choice"):
+        grade_pick(conn, next_unused_question(conn, passage_id), 0)

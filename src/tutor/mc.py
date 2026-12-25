@@ -27,11 +27,18 @@ right answer, and it can write a number that points at the wrong option. So
 it's never asked for a position. It writes the answer in a field of its own,
 and code picks the place at random and remembers it.
 
+And when you answer one:
+
+    question row (type = 'mc') + your pick (0 to 3)
+       │ grade_pick(): is the pick the row's correct_option? No LLM call.
+    GradedAnswer, saved as an attempt
+
 **What the checks can't tell.** The quote check proves the quote is in the
 passage, not that the answer is right or that every wrong option is wrong.
 Flags catch that (M3 concept "Capturing your feedback").
 """
 
+import json
 import random
 import re
 import sqlite3
@@ -40,7 +47,8 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 from tutor.config import get_settings
-from tutor.db import list_questions, save_mc_questions
+from tutor.db import list_questions, save_attempt, save_mc_questions
+from tutor.grading import Grade, GradedAnswer, tidy_answer
 from tutor.llm import complete_structured, load_prompt
 from tutor.questions import cut_source_phrase, mentions_the_source
 from tutor.quotes import normalize, quote_in_passage
@@ -48,6 +56,9 @@ from tutor.quotes import normalize, quote_in_passage
 MC_REASONING = "low"
 """How hard gpt-oss thinks before writing. Its thinking tokens count toward
 the free-tier limits, so it starts at the typed question writer's setting."""
+
+GRADED_BY_CODE = "code"
+"""What an MC attempt stores as its grading model: no LLM graded it."""
 
 REFERS_TO_OPTIONS = re.compile(
     r"\b(?:all|none|both|neither|any)\s+of\s+(?:the\s+above|these|them)\b", re.IGNORECASE
@@ -236,3 +247,79 @@ def write_mc_questions(
     #    saved, and the caller decides what to do.
     save_mc_questions(conn, passage["id"], pool, prompt.version)
     return pool
+
+
+def load_options(question: sqlite3.Row) -> list[Option]:
+    """Read an MC question's 4 options back from the database, in the order they're shown.
+
+    Args:
+        question: A row of the questions table with ``type`` ``'mc'``.
+
+    Returns:
+        The options.
+
+    Raises:
+        ValueError: If it's a typed question, which has no options.
+    """
+    if question["type"] != "mc":
+        raise ValueError(f"Question {question['id']} isn't multiple choice: it has no options.")
+    # model_validate() checks each dict and turns it back into an Option.
+    return [Option.model_validate(option) for option in json.loads(question["options"])]
+
+
+def grade_pick(
+    conn: sqlite3.Connection, question: sqlite3.Row, pick: int, session_id: str | None = None
+) -> GradedAnswer:
+    """Grade the option you picked by comparing it with the right one, with no LLM call.
+
+    It hands back the same ``GradedAnswer`` as ``grade_answer()`` does for a
+    typed answer, so everything after the grade works for both. There's no
+    same-answer check: that saves an LLM call and keeps the LLM's grade
+    steady, and a comparison is free and always gives the same result.
+
+    Args:
+        conn: An open connection.
+        question: A row of the questions table with ``type`` ``'mc'``.
+        pick: The position of the option you picked, from 0 to 3.
+        session_id: The study session, or None outside one.
+
+    Returns:
+        The grade, "correct" or "incorrect", never "partly correct".
+
+    Raises:
+        ValueError: If the question is typed, or ``pick`` isn't one of its options.
+    """
+    options = load_options(question)
+    # Checked by hand, because Python reads a negative index from the end:
+    # options[-1] would quietly grade the last option.
+    if not 0 <= pick < len(options):
+        raise ValueError(f"Pick {pick} isn't an option: expected 0 to {len(options) - 1}.")
+    picked = options[pick]
+    is_right = pick == question["correct_option"]
+
+    # The Grade form the LLM fills in for a typed answer, filled in by code.
+    # The quote was checked before the question was saved, and why the wrong
+    # option is wrong was written then too.
+    grade = Grade(
+        quotes=[question["quote"]],
+        missing=[],
+        wrong=[] if is_right else [picked.why_wrong],
+        extras=[],
+        verdict="correct" if is_right else "incorrect",
+    )
+    attempt_id = save_attempt(
+        conn,
+        question["id"],
+        session_id,
+        picked.text,
+        tidy_answer(picked.text),
+        grade,
+        # True: the quote behind this question passed the quote check.
+        True,
+        # What's behind this grade is the prompt that wrote the question.
+        question["prompt_version"],
+        GRADED_BY_CODE,
+        # An LLM call's settings; there was no call.
+        "",
+    )
+    return GradedAnswer(attempt_id, grade, supported=True, reused=False)
