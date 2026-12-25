@@ -46,11 +46,18 @@ On every 4th grade (M3 concept "Measuring the grader"), ``show`` packs
 your answer to "Is this grade right?": it carries ``"grade"`` and takes the
 same path through ``save_feedback``, which saves it as a sampled mark.
 
-Two more nodes sit on the forks: ``not_covered`` packs "the material doesn't
-cover this" as ``shown`` (a typed topic with no passage close enough), and
-``skip_passage`` saves a passage whose questions failed twice, so it's never
-picked again. A node that can come up empty records ``None`` in the state
-instead of raising, so the routing function can read what happened.
+**Multiple choice** (M3 concept "Multiple-choice questions") takes the same
+path. ``pick_passage`` also decides the turn's type (``turn_type``), and three
+steps look at it: ``pick_question`` uses that type's pool, ``ask`` hands out
+the options too and gets a position back, and ``grade`` compares it in code.
+
+Three more nodes sit on the forks: ``not_covered`` packs "the material doesn't
+cover this" as ``shown`` (a typed topic with no passage close enough);
+``fall_back_to_typed`` turns a multiple-choice turn into a typed one when the
+passage's MC questions failed twice; and ``skip_passage`` saves a passage
+whose typed questions failed twice, so it's never picked again. A node that
+can come up empty records ``None`` in the state instead of raising, so the
+routing function can read what happened.
 
 **Nothing is printed (M1 concept "API and UI").** In the web server, a node
 runs inside the server program, so ``print()`` would only reach the server's
@@ -77,6 +84,8 @@ from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from tutor.db import (
+    count_session_attempts,
+    get_attempt,
     get_flag,
     get_mark,
     get_passage,
@@ -99,6 +108,7 @@ from tutor.grading import GradedAnswer, grade_answer
 from tutor.graph.agent import ask_the_book, build_agent_graph, shown_answer
 from tutor.graph.state import Context, State
 from tutor.llm import UnusableAnswer
+from tutor.mc import grade_pick, load_options, type_for_turn, write_mc_questions
 from tutor.questions import write_questions
 from tutor.retrieval.search import search
 
@@ -120,14 +130,17 @@ def pick_passage(state: State, runtime: Runtime[Context]) -> dict:
     the passages you've been asked about in this session, so typing the same
     topic again moves on to the next-best passage (one question per passage
     per session). Picking a passage starts its count of question-writing
-    tries again at 0.
+    tries again at 0, and settles whether this turn is typed or multiple
+    choice (``type_for_turn()``).
 
     Args:
-        state: Needs ``topic``.
-        runtime: Gives the database connection, as ``runtime.context.conn``.
+        state: Needs ``topic``, and reads ``answer_type`` (typed if missing).
+        runtime: Gives the database connection, as ``runtime.context.conn``,
+            and the session id.
 
     Returns:
-        ``{"passage_id": ..., "write_tries": 0, "nothing_new": ...}``.
+        ``{"passage_id": ..., "write_tries": 0, "nothing_new": ...,
+        "turn_type": ...}``.
         ``passage_id`` is ``None`` when no passage is close enough to the
         typed topic (``nothing_new`` False), or every close one was asked
         this session or skipped (``nothing_new`` True).
@@ -166,24 +179,35 @@ def pick_passage(state: State, runtime: Runtime[Context]) -> dict:
         # Close passages exist, but every one was left out: nothing NEW on
         # this topic this session (rather than nothing close at all).
         nothing_new = passage_id is None and bool(results)
-    return {"passage_id": passage_id, "write_tries": 0, "nothing_new": nothing_new}
+    # Counting this session's attempts, instead of keeping a turn counter in
+    # the state, gives the same answer if a skipped passage brings us back here.
+    answered = count_session_attempts(conn, runtime.context.session_id)
+    turn_type = type_for_turn(state.get("answer_type", "typed"), answered)
+    return {
+        "passage_id": passage_id,
+        "write_tries": 0,
+        "nothing_new": nothing_new,
+        "turn_type": turn_type,
+    }
 
 
 def pick_question(state: State, runtime: Runtime[Context]) -> dict:
-    """Pick the passage's next unused question, writing a pool of questions first if it's empty.
+    """Pick the passage's next unused question of the turn's type, writing a pool if it's empty.
 
     Each time it writes, it adds 1 to ``write_tries``. A write that saves no
     question (no quote passed its check) and a write whose LLM answer was
     unusable (``UnusableAnswer``, e.g. 2 questions instead of 3) both leave
     the pool empty, so both count as a failed try. The routing function then
-    sends the graph back here to write once more, or on to ``skip_passage``.
+    sends the graph back here to write once more, or on to
+    ``fall_back_to_typed`` (multiple choice) or ``skip_passage`` (typed).
 
     The question is only picked here, not marked used: ``grade`` marks it
     after the answer is graded, so a question you stop before answering
     comes back next session.
 
     Args:
-        state: Needs ``passage_id`` and ``write_tries``.
+        state: Needs ``passage_id`` and ``write_tries``, and reads
+            ``turn_type`` (typed if missing).
         runtime: Gives the database connection.
 
     Returns:
@@ -193,22 +217,49 @@ def pick_question(state: State, runtime: Runtime[Context]) -> dict:
     conn = runtime.context.conn
     passage_id = state["passage_id"]
     write_tries = state["write_tries"]
-    question = next_unused_question(conn, passage_id)
+    turn_type = state.get("turn_type", "typed")
+    question = next_unused_question(conn, passage_id, turn_type)
     if question is None:
         # The pool is empty: one LLM call writes 3 questions, and the ones
         # whose quote is really in the passage are saved. write_questions()
         # returns Question objects, which have no id, so the pool is read
         # again to get a saved row.
         write_tries += 1
+        # Functions are values in Python, so the right writer can be picked
+        # here and called below. Both take the same arguments.
+        write = write_mc_questions if turn_type == "mc" else write_questions
         try:
-            write_questions(conn, get_passage(conn, passage_id))
+            write(conn, get_passage(conn, passage_id))
         except UnusableAnswer:
             # The LLM's answer couldn't be used, so nothing was saved: the
             # pool stays empty, and this try counts as failed. Any other
             # error (free limit reached, a bug) still stops the turn.
             pass
-        question = next_unused_question(conn, passage_id)
+        question = next_unused_question(conn, passage_id, turn_type)
     return {"question_id": None if question is None else question["id"], "write_tries": write_tries}
+
+
+def fall_back_to_typed(state: State, runtime: Runtime[Context]) -> dict:
+    """Make this a typed turn, because no usable multiple-choice question could be written.
+
+    Skipping a passage is for good, and one that gives poor MC questions may
+    still give good typed ones. So the passage gets its 2 typed tries first,
+    and only if those fail too is it skipped.
+
+    Args:
+        state: Needs ``passage_id``.
+        runtime: Unused; every node takes it.
+
+    Returns:
+        ``{"turn_type": "typed", "write_tries": 0}``: ``pick_question`` then
+        starts again with the typed pool.
+    """
+    logger.warning(
+        "No usable multiple-choice question for passage %s in %s tries. Asking a typed one.",
+        state["passage_id"],
+        MAX_WRITE_TRIES,
+    )
+    return {"turn_type": "typed", "write_tries": 0}
 
 
 def ask(state: State, runtime: Runtime[Context]) -> dict:
@@ -224,7 +275,8 @@ def ask(state: State, runtime: Runtime[Context]) -> dict:
         runtime: Gives the database connection.
 
     Returns:
-        ``{"answer": ...}``: what the caller resumed with.
+        ``{"answer": ...}``: what the caller resumed with. For a
+        multiple-choice question that's the position of your pick, from 0.
     """
     # A harmless read: it runs again on resume, and gives the same question.
     question = get_question(runtime.context.conn, state["question_id"])
@@ -232,13 +284,22 @@ def ask(state: State, runtime: Runtime[Context]) -> dict:
     # 1. Call interrupt() with what the caller needs to show you:
     #    {"pause": "answer", "question": <the question's text>}.
     #    1st run: the graph stops here. On resume: interrupt() returns your answer.
-    answer = interrupt({"pause": "answer", "question": question["text"]})
+    #    A multiple-choice question adds "options", the 4 texts in order. Only
+    #    the texts: the note goes to the caller, and it mustn't give away which
+    #    one is right before you've answered.
+    note = {"pause": "answer", "question": question["text"]}
+    if question["type"] == "mc":
+        note["options"] = [option.text for option in load_options(question)]
+    answer = interrupt(note)
     # 2. Return the answer under the "answer" key.
     return {"answer": answer}
 
 
 def grade(state: State, runtime: Runtime[Context]) -> dict:
-    """Grade the answer against the question's passage, then mark the question as asked.
+    """Grade the answer, by the LLM or in code, then mark the question as asked.
+
+    The question's own type decides: a typed answer goes to the LLM grader,
+    a multiple-choice pick is compared with the right option.
 
     Args:
         state: Needs ``question_id`` and ``answer``.
@@ -254,7 +315,11 @@ def grade(state: State, runtime: Runtime[Context]) -> dict:
     question = get_question(conn, state["question_id"])
     # The session id is saved with the attempt, so pick_passage can tell
     # which passages were asked this session.
-    result = grade_answer(conn, question, state["answer"], runtime.context.session_id)
+    session_id = runtime.context.session_id
+    if question["type"] == "mc":
+        result = grade_pick(conn, question, state["answer"], session_id)
+    else:
+        result = grade_answer(conn, question, state["answer"], session_id)
     # Only now, with the grade saved, does the question count as asked.
     mark_question_used(conn, question["id"])
     return {"result": result}
@@ -297,6 +362,12 @@ def pack_shown(
         that doesn't answer it. Always False for "no_support": an
         unsupported grade is never sampled.
 
+        A multiple-choice turn (M3 concept "Multiple-choice questions") is
+        always "graded", and adds ``options``: one ``{"text", "why_wrong",
+        "picked"}`` per option, in order, where ``why_wrong`` is ``None``
+        for the right one. Its ``grade_choices`` is empty: "Grade is wrong"
+        doesn't apply.
+
         ``"passage"`` is ``{"section": "1.3.1.2 Classification", "pages":
         "23–24", "text": ...}``.
     """
@@ -319,9 +390,11 @@ def pack_shown(
     # save_feedback saves your answer, packing again turns it off.
     mark = get_mark(conn, result.attempt_id)
     answered = mark is not None and bool(mark["sampled"])
+    question = get_question(conn, question_id)
+    is_mc = question["type"] == "mc"
     feedback = {
         "your_verdict": result.your_verdict,
-        "grade_choices": grade_choices(tutor_verdict, result.your_verdict),
+        "grade_choices": [] if is_mc else grade_choices(tutor_verdict, result.your_verdict),
         # The label, not the saved id: it's ready to show as it is.
         "flag": None
         if flag is None
@@ -339,6 +412,15 @@ def pack_shown(
             "passage": shown_passage,
         }
     grade = result.grade
+    # Now that it's answered, every option is shown with why it's wrong. The
+    # attempt saved your pick's text, and no two options are the same.
+    options = {}
+    if is_mc:
+        picked = get_attempt(conn, result.attempt_id)["answer"]
+        options["options"] = [
+            {**option.model_dump(), "picked": option.text == picked}
+            for option in load_options(question)
+        ]
     # list(...) copies each list, so the dict holds plain lists of its own.
     # "**feedback" copies the feedback dict's three keys into this one.
     return {
@@ -349,6 +431,7 @@ def pack_shown(
         "wrong": list(grade.wrong),
         "extras": list(grade.extras),
         "quotes": list(grade.quotes),
+        **options,
         **feedback,
         "passage": shown_passage,
     }

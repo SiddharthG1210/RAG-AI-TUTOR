@@ -4,13 +4,15 @@ Run from the repo root, after ingesting chapter 1 (it needs the Groq key in ``.e
 
     uv run python scripts/study.py                      # "You choose": the next new passage
     uv run python scripts/study.py --topic "gradient descent"
+    uv run python scripts/study.py --answers mixed     # every 3rd question multiple choice
 
 M1 concepts "The study loop: state, nodes, edges" and "Pausing for your
 answer". This is the starter, and the caller of the graph. The graph stops at
 each pause (``interrupt()``) and hands back what to show you; this script
 shows it, reads what you type, and resumes the graph with it:
 
-    pause "answer": it prints the question and reads your answer
+    pause "answer": it prints the question and reads your answer (or, for
+                    multiple choice, the number of the option you pick)
     pause "next":   it prints what the turn shows (the grade and the passage,
                     or a message), then reads the next topic, Enter for
                     "You choose", "? your question" to ask the book, w for
@@ -27,6 +29,10 @@ On 1 grade in every 4 (M3 concept "Measuring the grader"), the pause first
 asks "Is this grade right?" and reads the grade you'd give before anything
 else; the answer goes into the grading report (``scripts/report.py``).
 
+``--answers`` picks what the whole session asks (M3 concept "Multiple-choice
+questions"): typed (the default), mc or mixed. After a multiple-choice grade,
+w isn't offered: code did the grading, so only the question can be flagged.
+
 The browser page (``src/tutor/api/``) is the other caller: it hands out and
 reads the same notes, one click at a time.
 
@@ -38,7 +44,9 @@ Each turn usually makes two real LLM calls: one to write a passage's
 questions (only when its pool is empty) and one to grade your answer (none
 when you send the same answer again). A passage whose questions fail is
 written once more, and after a second failure it's skipped and another
-passage is picked, so a bad passage adds up to 2 more calls. Each question
+passage is picked, so a bad passage adds up to 2 more calls. A multiple-choice
+turn makes one call at most (writing the pool), and grading makes none; if
+the pool fails twice, the turn asks a typed question instead. Each question
 for the book adds up to 4 (up to 3 that can order a search, and the answer).
 """
 
@@ -55,6 +63,7 @@ from tutor.feedback import FLAG_REASONS, SAMPLE_EVERY, sample_choices
 from tutor.graph.build import build_graph
 from tutor.graph.state import Context
 from tutor.llm import FreeLimitReached
+from tutor.mc import ANSWER_TYPES
 
 
 def parse_args() -> argparse.Namespace:
@@ -67,6 +76,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--topic",
         help='what to study first, e.g. "gradient descent"; the next new passage if not given',
+    )
+    parser.add_argument(
+        "--answers",
+        choices=list(ANSWER_TYPES),
+        default="typed",
+        help="typed, multiple choice (mc), or mixed: every 3rd question multiple choice",
     )
     parser.add_argument("--db", type=Path, default=Path("data/tutor.db"), help="the database")
     return parser.parse_args()
@@ -91,6 +106,20 @@ def read_answer(question: str) -> str:
     return answer
 
 
+def read_pick(question: str, options: list[str]) -> int:
+    """Show a multiple-choice question at pause 1 and read which option you pick.
+
+    Args:
+        question: The question's text.
+        options: The 4 options, in order.
+
+    Returns:
+        The position of your pick, from 0.
+    """
+    print(f"\nQuestion: {question}")
+    return pick_one(options, "Your answer")
+
+
 def print_shown(shown: dict) -> None:
     """At pause 2, print what the turn shows: the grade and the passage, or a message.
 
@@ -113,6 +142,13 @@ def print_shown(shown: dict) -> None:
     # Your own grade and a flag (M3); not_covered has neither key.
     print_feedback(shown)
     if shown["kind"] == "graded":
+        # Multiple choice: every option, with why each wrong one is wrong.
+        options = shown.get("options")
+        for option in options or ():
+            mark = "right" if option["why_wrong"] is None else "wrong"
+            mine = " (your pick)" if option["picked"] else ""
+            reason = f": {option['why_wrong']}" if option["why_wrong"] else ""
+            print(f"  [{mark}] {option['text']}{mine}{reason}")
         # Each list prints only when it has something in it.
         for label, key in (
             ("Missing", "missing"),
@@ -120,7 +156,8 @@ def print_shown(shown: dict) -> None:
             ("Extras (no penalty)", "extras"),
             ("Based on", "quotes"),
         ):
-            if shown[key]:
+            # The options above already say why your pick is wrong.
+            if shown[key] and not (options and key == "wrong"):
                 print(f"{label}:")
                 for item in shown[key]:
                     print(f"  - {item}")
@@ -201,14 +238,17 @@ def read_next(shown: dict) -> dict:
     # After "I couldn't find support for this grade" there's no tutor grade
     # to call wrong, so w gives your grade instead.
     w_label = "Grade is wrong" if shown["kind"] == "graded" else "give your grade"
-    feedback_options = f'w for "{w_label}", f to flag the question, ' if can_give_feedback else ""
+    # After multiple choice there are no grades to choose from, so no w.
+    can_regrade = can_give_feedback and bool(shown["grade_choices"])
+    feedback_options = f'w for "{w_label}", ' if can_regrade else ""
+    feedback_options += "f to flag the question, " if can_give_feedback else ""
     line = input(
         '\nNext: type a topic, press Enter for "You choose", "? your question" to ask the book, '
         f"{feedback_options}or s to stop: "
     ).strip()
     if line.lower() == "s":
         return {"stop": True, "topic": None}
-    if can_give_feedback and line.lower() == "w":
+    if can_regrade and line.lower() == "w":
         choices = shown["grade_choices"]
         return {"stop": False, "topic": None, "grade": choices[pick_one(choices, "Your grade")]}
     if can_give_feedback and line.lower() == "f":
@@ -248,12 +288,13 @@ def read_sample(shown: dict) -> dict:
     return {"stop": False, "topic": None, "grade": choices[pick][1]}
 
 
-def run_session(conn: sqlite3.Connection, topic: str | None) -> None:
+def run_session(conn: sqlite3.Connection, topic: str | None, answer_type: str = "typed") -> None:
     """Run one study session: start the graph, then resume it at every pause until it ends.
 
     Args:
         conn: The open connection to the tutor's database.
         topic: The first turn's topic, or ``None`` for "You choose".
+        answer_type: What the session asks: "typed", "mc" or "mixed".
     """
     graph = build_graph()
     # A new id for each run: one run is one session. uuid4() makes a random
@@ -266,14 +307,19 @@ def run_session(conn: sqlite3.Connection, topic: str | None) -> None:
     context = Context(conn=conn, session_id=session_id)
 
     # Start: the graph runs until its first pause (or its end), then returns.
-    result = graph.invoke({"topic": topic}, config, context=context)
+    start = {"topic": topic, "answer_type": answer_type}
+    result = graph.invoke(start, config, context=context)
 
     # The last reply, so that after feedback only a short line is printed.
     reply: object = None
     while "__interrupt__" in result:
         note = result["__interrupt__"][0].value
         if note["pause"] == "answer":
-            reply = read_answer(note["question"])
+            # Only a multiple-choice question's note has options.
+            if "options" in note:
+                reply = read_pick(note["question"], note["options"])
+            else:
+                reply = read_answer(note["question"])
         else:
             # After a question for the book or your feedback, the same turn
             # comes round again: print only what's new, not the grade a
@@ -305,7 +351,7 @@ def main() -> None:
 
     conn = connect(args.db)
     try:
-        run_session(conn, args.topic)
+        run_session(conn, args.topic, args.answers)
     except FreeLimitReached:
         print("\nFree limit reached: Groq's free tier is used up for now. Try again later.")
     finally:

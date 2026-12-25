@@ -43,13 +43,17 @@ class SessionLost(Exception):
     """
 
 
-def start_session(graph: CompiledStateGraph, db_path: Path, topic: str | None) -> tuple[str, dict]:
+def start_session(
+    graph: CompiledStateGraph, db_path: Path, topic: str | None, answer_type: str = "typed"
+) -> tuple[str, dict]:
     """Start a new session: make its id, and run the graph to its first pause.
 
     Args:
         graph: The compiled study graph, built once for the whole server.
         db_path: The tutor's database file.
         topic: The first turn's topic, or ``None`` for "You choose".
+        answer_type: What the whole session asks: "typed", "mc" (multiple
+            choice) or "mixed" (M3 concept "Multiple-choice questions").
 
     Returns:
         The new session id, and the first pause's note: ``{"pause":
@@ -64,7 +68,7 @@ def start_session(graph: CompiledStateGraph, db_path: Path, topic: str | None) -
     # uuid4() makes a random id that's practically never repeated; .hex is it
     # as 32 letters and digits, e.g. "3f9a…".
     session_id = uuid.uuid4().hex
-    note = _run(graph, db_path, session_id, {"topic": topic})
+    note = _run(graph, db_path, session_id, {"topic": topic, "answer_type": answer_type})
     if note is None:
         raise RuntimeError("The study graph ended before its first pause.")
     return session_id, note
@@ -80,8 +84,8 @@ def resume_session(
         db_path: The tutor's database file.
         session_id: The id ``start_session()`` gave, sent back by the page.
         reply: What the paused node's ``interrupt()`` returns: your answer
-            (text) at the "answer" pause, ``{"stop": ..., "topic": ...}`` at
-            the "next" pause.
+            (text, or a multiple-choice pick's position) at the "answer"
+            pause, ``{"stop": ..., "topic": ...}`` at the "next" pause.
 
     Returns:
         The next pause's note, or ``None`` when the session ended (you stopped).

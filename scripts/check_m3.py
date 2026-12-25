@@ -7,7 +7,7 @@ Run from the repo root, after ingesting chapter 1 and answering a few questions:
 M3 concept "Checking M3's 'Done when' list". One command that says whether M3
 is done, to run before tagging the release. It copies the database to a
 temporary file and checks each goal (PLAN.md › Roadmap › M3 › "How M3 is
-checked"), printing PASS, FAIL or NOT BUILT YET for each:
+checked"), printing PASS or FAIL for each:
 
 1. **Correcting a grade** changes what the same answer gets next time.
 2. **A flagged question** is never asked again.
@@ -15,8 +15,8 @@ checked"), printing PASS, FAIL or NOT BUILT YET for each:
    table and the flags by reason.
 4. **The regression set** holds at least 15 answers. This only counts them:
    ``scripts/regrade.py`` grades them, as a separate step before the release.
-5. **Multiple choice**: not built yet. The M3 concept "Multiple-choice
-   questions" fills in ``check_multiple_choice()``.
+5. **Multiple choice**: 10 questions pass the quote check, and answering
+   them makes no LLM call.
 
 The chain, from the database file to the exit code:
 
@@ -26,7 +26,7 @@ The chain, from the database file to the exit code:
        │ one check_…() function per goal, in the order above
     (status, detail) for each goal, e.g. ("PASS", "attempt 10: …")
        │ print_result()
-    a PASS / FAIL / NOT BUILT YET line for each goal
+    a PASS / FAIL line for each goal
        │ all of them "PASS"?
     exit code 0 (M3 is done) or 1 (it isn't)
 
@@ -34,9 +34,16 @@ The chain, from the database file to the exit code:
 database those would change your grades, your question pool and your report.
 The copy is deleted at the end, so ``data/tutor.db`` never sees them.
 
-**LLM calls:** none when the database already has a supported attempt (a
-grade whose quotes checked out). Without one, goal 1 first grades one fresh
-answer, which is 1 real call and needs the Groq key in ``.env``.
+Goals 1 to 3 are about typed questions, so they pass over multiple-choice
+ones: those share the questions and attempts tables, but code grades them, so
+their grades are never corrected or sampled.
+
+**LLM calls:** goal 5 writes the multiple-choice questions, usually in 4 or 5
+real calls and never for more than 8 passages (a malformed answer is asked
+for once more, so 16 calls at the very most). It waits 20 seconds between
+passages, to stay under Groq's tokens-per-minute limit. Goal 1 adds 1 call
+only when the database has no supported typed attempt (a grade whose quotes
+checked out). It all needs the Groq key in ``.env``.
 """
 
 import argparse
@@ -46,6 +53,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # regrade.py sits next to this file. When Python runs a script, it puts that
@@ -55,22 +63,35 @@ from pathlib import Path
 from regrade import REGRESSION_SET
 
 from tutor.api.ui import report_markdown
-from tutor.db import connect, next_unused_question, save_attempt
+from tutor.db import connect, get_question, list_passages, next_unused_question, save_attempt
 from tutor.feedback import FLAG_REASONS, VERDICTS, correct_grade, flag_question
 from tutor.grading import Grade, grade_answer
+from tutor.llm import FreeLimitReached, UnusableAnswer
+from tutor.mc import grade_pick, load_options, write_mc_questions
+from tutor.quotes import quote_in_passage
 from tutor.report import MIN_SAMPLED, Report, build_report
 
 PASS = "PASS"
 FAIL = "FAIL"
-NOT_BUILT = "NOT BUILT YET"
 
 Result = tuple[str, str]
 """What every goal function returns: ``(status, detail)``. The status is one of
-the three constants above; the detail says what was seen, to judge it by. This
+the two constants above; the detail says what was seen, to judge it by. This
 line is a type alias: a readable name for a type, with no effect at runtime."""
 
 MIN_REGRESSION_ANSWERS = 15
 """How many answers the regression set needs (PLAN.md › Roadmap › M3 › Done when)."""
+
+MC_NEEDED = 10
+"""How many multiple-choice questions must pass (PLAN.md › Roadmap › M3 › Done when)."""
+
+MC_MAX_PASSAGES = 8
+"""The most passages goal 5 writes questions for. Each gives up to 3, so 4 are
+enough when none fails; the cap stops a bad prompt from using up the free tier."""
+
+MC_PAUSE_SECONDS = 20.0
+"""The wait between two writes. One uses about 2,300 tokens, and Groq's free
+tier allows gpt-oss-20b 8,000 a minute."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -95,10 +116,10 @@ def print_result(goal: str, result: Result) -> None:
         result: The ``(status, detail)`` its check returned.
     """
     status, detail = result
-    # f"{status:<13}" pads the status with spaces to 13 characters, the length
-    # of "NOT BUILT YET", so the goals line up in one column.
-    print(f"{status:<13}  {goal}")
-    print(f"{'':<13}  {detail}")
+    # f"{status:<4}" pads the status with spaces to 4 characters, the length
+    # of "PASS" and "FAIL", so the goals and details line up in one column.
+    print(f"{status:<4}  {goal}")
+    print(f"{'':<4}  {detail}")
 
 
 def count_llm_calls(conn: sqlite3.Connection) -> int:
@@ -117,7 +138,7 @@ def count_llm_calls(conn: sqlite3.Connection) -> int:
 
 
 def newest_supported_attempt(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    """Return the newest attempt whose grade's quotes checked out, or None.
+    """Return the newest typed attempt whose grade's quotes checked out, or None.
 
     Args:
         conn: The connection to the copy.
@@ -126,7 +147,9 @@ def newest_supported_attempt(conn: sqlite3.Connection) -> sqlite3.Row | None:
         The attempt's row, or ``None`` if there's no supported attempt yet.
     """
     return conn.execute(
-        "SELECT * FROM attempts WHERE supported = 1 ORDER BY id DESC LIMIT 1"
+        "SELECT attempts.* FROM attempts JOIN questions ON questions.id = attempts.question_id "
+        "WHERE attempts.supported = 1 AND questions.type = 'typed' "
+        "ORDER BY attempts.id DESC LIMIT 1"
     ).fetchone()
 
 
@@ -153,9 +176,11 @@ def check_correction(conn: sqlite3.Connection) -> Result:
     if attempt is None:
         # None yet: grade one fresh answer (1 real LLM call). The question's
         # own key points, joined into one text, make a sensible answer.
-        question = conn.execute("SELECT * FROM questions ORDER BY id LIMIT 1").fetchone()
+        question = conn.execute(
+            "SELECT * FROM questions WHERE type = 'typed' ORDER BY id LIMIT 1"
+        ).fetchone()
         if question is None:
-            return FAIL, "nothing to check on: the database has no questions yet"
+            return FAIL, "nothing to check on: the database has no typed questions yet"
         # key_points is stored as a JSON list, so json.loads turns it back into one.
         fresh = grade_answer(conn, question, " ".join(json.loads(question["key_points"])))
         attempt = conn.execute(
@@ -206,11 +231,13 @@ def check_flag(conn: sqlite3.Connection) -> Result:
     """
     # 1. A passage with something to ask (MIN(used) = 0: at least one question
     #    is unused) and at least 2 unflagged questions, so one is left after
-    #    flagging. GROUP BY makes one group per passage; HAVING filters the
+    #    flagging. Typed ones only, because next_unused_question() hands out
+    #    those. GROUP BY makes one group per passage; HAVING filters the
     #    groups, the way WHERE filters single rows.
     passage = conn.execute(
         "SELECT passage_id FROM questions "
-        "WHERE NOT EXISTS (SELECT 1 FROM flags WHERE flags.question_id = questions.id) "
+        "WHERE type = 'typed' "
+        "AND NOT EXISTS (SELECT 1 FROM flags WHERE flags.question_id = questions.id) "
         "GROUP BY passage_id HAVING COUNT(*) >= 2 AND MIN(used) = 0 "
         "ORDER BY passage_id LIMIT 1"
     ).fetchone()
@@ -260,11 +287,13 @@ def add_made_up_attempts(conn: sqlite3.Connection, count: int) -> None:
         count: How many to add.
 
     Raises:
-        ValueError: If the database has no question to attach them to.
+        ValueError: If the database has no typed question to attach them to.
     """
-    question = conn.execute("SELECT id FROM questions ORDER BY id LIMIT 1").fetchone()
+    question = conn.execute(
+        "SELECT id FROM questions WHERE type = 'typed' ORDER BY id LIMIT 1"
+    ).fetchone()
     if question is None:
-        raise ValueError("The database has no questions, so no attempt can be made up.")
+        raise ValueError("The database has no typed questions, so no attempt can be made up.")
     for number in range(count):
         # % is the remainder after dividing, so this walks through the 3
         # verdicts in turn: 0, 1, 2, 0, 1 …
@@ -299,11 +328,14 @@ def top_up_samples(conn: sqlite3.Connection, needed: int) -> int:
     Returns:
         How many of them are made-up attempts.
     """
-    # The supported attempts that aren't sampled yet, newest first.
+    # The supported typed attempts that aren't sampled yet, newest first.
+    # (correct_grade() refuses a multiple-choice one.)
     query = (
-        "SELECT id, verdict FROM attempts WHERE supported = 1 "
-        "AND id NOT IN (SELECT attempt_id FROM marks WHERE sampled = 1) "
-        "ORDER BY id DESC LIMIT ?"
+        "SELECT attempts.id, attempts.verdict FROM attempts "
+        "JOIN questions ON questions.id = attempts.question_id "
+        "WHERE attempts.supported = 1 AND questions.type = 'typed' "
+        "AND attempts.id NOT IN (SELECT attempt_id FROM marks WHERE sampled = 1) "
+        "ORDER BY attempts.id DESC LIMIT ?"
     )
     made_up = needed - len(conn.execute(query, (needed,)).fetchall())
     add_made_up_attempts(conn, made_up)
@@ -407,17 +439,108 @@ def check_regression_set() -> Result:
 def check_multiple_choice(conn: sqlite3.Connection) -> Result:
     """Goal 5: 10 multiple-choice questions pass the quote check, and answering them is free.
 
-    A stub: the M3 concept "Multiple-choice questions" fills in its body. It
-    will write 10 multiple-choice questions on the copy, check their quotes,
-    answer them, and check that answering added no row to the token log.
+    It writes fresh questions on the copy (real LLM calls), checks each saved
+    quote against its passage again, then answers each question twice: with
+    the right option and with a wrong one. Both must get the right verdict,
+    and the token log must not gain a row while answering.
 
     Args:
-        conn: The connection to the copy. Unused until the body is filled in.
+        conn: The connection to the copy.
 
     Returns:
-        NOT BUILT YET, until that concept lands.
+        PASS if 10 questions hold up and answering them made no LLM call.
+        FAIL otherwise, also when Groq's free limit stops the writing.
     """
-    return NOT_BUILT, 'the M3 concept "Multiple-choice questions" adds this check'
+    before = count_llm_calls(conn)
+    try:
+        question_ids, tried = write_mc_on_copy(conn)
+    except FreeLimitReached as error:
+        # Caught here, so the other goals' results are still printed.
+        return FAIL, f"couldn't write the questions: {error}"
+    writing_calls = count_llm_calls(conn) - before
+
+    before = count_llm_calls(conn)
+    problems = [problem for id_ in question_ids for problem in mc_problems(conn, id_)]
+    answering_calls = count_llm_calls(conn) - before
+
+    detail = (
+        f"{len(question_ids)} questions kept from {tried} passages ({writing_calls} LLM calls "
+        f"to write them); each answered right and wrong with {answering_calls} LLM calls"
+    )
+    if len(question_ids) < MC_NEEDED:
+        problems.append(f"only {len(question_ids)} of {MC_NEEDED} questions")
+    if answering_calls:
+        problems.append("answering made LLM calls")
+    if problems:
+        return FAIL, f"{'; '.join(problems)} ({detail})"
+    return PASS, detail
+
+
+def write_mc_on_copy(conn: sqlite3.Connection) -> tuple[list[int], int]:
+    """Write multiple-choice questions for passages across the chapter, until there are 10.
+
+    Args:
+        conn: The connection to the copy.
+
+    Returns:
+        The new questions' ids, at most ``MC_NEEDED``, and how many passages
+        it took.
+
+    Raises:
+        FreeLimitReached: If Groq's free tier stops a call.
+    """
+    # The last id before writing: every id above it is a question written here.
+    last_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM questions").fetchone()[0]
+    passages = list_passages(conn)
+    count = min(MC_MAX_PASSAGES, len(passages))
+    kept = tried = 0
+    for i in range(count):
+        if kept >= MC_NEEDED:
+            break
+        if i > 0:
+            time.sleep(MC_PAUSE_SECONDS)
+        # Evenly spread: with 49 passages and 8 to pick, about every 6th one.
+        passage = passages[i * len(passages) // count]
+        tried += 1
+        print(f"Writing multiple-choice questions: passage {tried}, {kept} kept so far …")
+        try:
+            kept += len(write_mc_questions(conn, passage))
+        except UnusableAnswer:
+            # The LLM's answer broke the schema. The study loop would try
+            # again; here the next passage will do.
+            continue
+    rows = conn.execute(
+        "SELECT id FROM questions WHERE type = 'mc' AND id > ? ORDER BY id LIMIT ?",
+        (last_id, MC_NEEDED),
+    )
+    return [row["id"] for row in rows], tried
+
+
+def mc_problems(conn: sqlite3.Connection, question_id: int) -> list[str]:
+    """Check one saved multiple-choice question: its quote, and the grade of a right and wrong pick.
+
+    Args:
+        conn: The connection to the copy.
+        question_id: The question.
+
+    Returns:
+        One line per problem; an empty list when the question holds up.
+    """
+    question = get_question(conn, question_id)
+    text = conn.execute(
+        "SELECT text FROM passages WHERE id = ?", (question["passage_id"],)
+    ).fetchone()["text"]
+    problems = []
+    if not quote_in_passage(question["quote"], text):
+        problems.append(f"question {question_id}: its quote isn't in the passage")
+    right = question["correct_option"]
+    # The option after the right one. "%" wraps round from the last to the first.
+    wrong = (right + 1) % len(load_options(question))
+    for pick, expected in ((right, "correct"), (wrong, "incorrect")):
+        verdict = grade_pick(conn, question, pick).final_verdict
+        if verdict != expected:
+            problems.append(f"question {question_id}: pick {pick} got {verdict!r}")
+    return problems
 
 
 def main() -> None:

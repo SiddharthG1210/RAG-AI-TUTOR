@@ -43,6 +43,12 @@ Ask the book and the choice of what's next all wait until you answer it, so
 the grading report's sample has no gaps. Your answer goes to the paused
 session like "Save my grade", and the usual screen comes back.
 
+**Multiple choice** (M3 concept "Multiple-choice questions"). The start
+screen asks once per session whether the questions are typed, multiple choice
+or mixed. A multiple-choice question shows its 4 options as round buttons in
+place of the answer box. After the grade, every option is listed with why it's
+wrong, and "Your feedback" offers only the flag, because code did the grading.
+
 A second tab, "Grading report", shows the report (``tutor.report``): it's
 built afresh from the database each time you open the tab.
 """
@@ -57,6 +63,7 @@ from tutor.api.session import SessionLost, resume_session, start_session
 from tutor.db import connect
 from tutor.feedback import FLAG_REASONS, SAMPLE_EVERY, sample_choices
 from tutor.llm import FreeLimitReached
+from tutor.mc import ANSWER_TYPES
 from tutor.report import MIN_SAMPLED, Report, build_report
 
 CREDIT = (
@@ -118,6 +125,9 @@ class Screen:
             ``(label, verdict)`` pairs, or ``None`` to hide that section
             (the grade isn't in the sample, or you've answered). While it's
             shown, ``choosing`` is False, so the rest waits.
+        options: A multiple-choice question's options, shown in place of the
+            answer box, or ``None`` for a typed question.
+        picked: The position of the option you picked, once it's graded.
     """
 
     session_id: str | None
@@ -133,6 +143,8 @@ class Screen:
     grade_choices: tuple[str, ...] | None = None
     grade_label: str = ""
     sample_choices: tuple[tuple[str, str], ...] | None = None
+    options: tuple[str, ...] | None = None
+    picked: int | None = None
 
 
 def result_markdown(shown: dict) -> str:
@@ -146,7 +158,8 @@ def result_markdown(shown: dict) -> str:
         For a grade: the verdict in bold (with "reused" when the same answer
         was graded before), your grade and the flag if there are any, then
         each non-empty list as bullets: Missing, Wrong, Extras and Based on
-        (the grade's quotes). Otherwise the message, plus your grade and the
+        (the grade's quotes). For multiple choice, the options with why each
+        is wrong take the place of Wrong. Otherwise the message, plus your grade and the
         flag after "I couldn't find support for this grade".
     """
     if shown["kind"] != "graded":
@@ -154,6 +167,10 @@ def result_markdown(shown: dict) -> str:
         return "\n".join([shown["message"], *feedback_lines(shown)])
     reused = " (reused: you gave this answer before)" if shown["reused"] else ""
     lines = [f"**Verdict: {shown['verdict']}**{reused}", *feedback_lines(shown)]
+    options = shown.get("options")
+    if options:
+        lines.append("\nOptions:")
+        lines.extend(option_line(option) for option in options)
     # Each list shows only when it has something in it. In Markdown, a line
     # starting with "- " is a bullet.
     for label, key in (
@@ -162,10 +179,28 @@ def result_markdown(shown: dict) -> str:
         ("Extras (no penalty)", "extras"),
         ("Based on", "quotes"),
     ):
-        if shown[key]:
+        # The options list already says why your pick is wrong.
+        if shown[key] and not (options and key == "wrong"):
             lines.append(f"\n{label}:")
             lines.extend(f"- {item}" for item in shown[key])
     return "\n".join(lines)
+
+
+def option_line(option: dict) -> str:
+    """Write one multiple-choice option as a Markdown bullet, now that it's been answered.
+
+    Args:
+        option: ``{"text", "why_wrong", "picked"}``, as ``pack_shown()``
+            packs it; ``why_wrong`` is ``None`` for the right one.
+
+    Returns:
+        e.g. "- ❌ They need no data *(your pick)*: they still learn from data."
+    """
+    is_right = option["why_wrong"] is None
+    mine = " *(your pick)*" if option["picked"] else ""
+    if is_right:
+        return f"- ✅ **{option['text']}**{mine}"
+    return f"- ❌ {option['text']}{mine}: {option['why_wrong']}"
 
 
 def feedback_lines(shown: dict) -> list[str]:
@@ -222,7 +257,8 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
     Args:
         session_id: The session the note belongs to.
         note: What the pausing node handed to ``interrupt()``: ``{"pause":
-            "answer", "question": ...}`` or ``{"pause": "next", "shown": ...}``.
+            "answer", "question": ...}`` (plus ``"options"`` for multiple
+            choice) or ``{"pause": "next", "shown": ...}``.
         question: After Submit, the question you answered, so it stays on
             screen above its grade. "" when the turn had no question (a topic
             the material doesn't cover).
@@ -232,8 +268,15 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         The screen to render.
     """
     if note["pause"] == "answer":
-        # Pause 1: only the question and an empty, open answer box.
-        return Screen(session_id, question=note["question"], answering=True, choosing=False)
+        # Pause 1: only the question, with an empty, open answer box or the options.
+        options = note.get("options")
+        return Screen(
+            session_id,
+            question=note["question"],
+            answering=True,
+            choosing=False,
+            options=tuple(options) if options else None,
+        )
     # Pause 2: the grade (or the message), the passage if there is one, the
     # last Ask the book answer if there is one, and the choice of what's next.
     # "not_covered" has no passage.
@@ -245,6 +288,10 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
     # The sample's ask (M3 concept "Measuring the grader"): only ever on a
     # "graded" turn, so shown["verdict"] is there to label the choices.
     asking = has_grade and shown["ask_agreement"]
+    # After a multiple-choice turn, the note holds the options and your pick.
+    # enumerate() numbers them from 0; next() takes the picked one's number.
+    options = shown.get("options")
+    picked = next((i for i, o in enumerate(options) if o["picked"]), None) if options else None
     return Screen(
         session_id,
         question=question or None,
@@ -264,6 +311,8 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         sample_choices=tuple(sample_choices(shown["verdict"])) if asking else None,
         # While the sample's ask is pending, nothing else is offered.
         choosing=not asking,
+        options=tuple(option["text"] for option in options) if options else None,
+        picked=picked,
     )
 
 
@@ -316,7 +365,11 @@ def report_markdown(report: Report) -> str:
 
 
 def on_study(
-    graph: CompiledStateGraph, db_path: Path, session_id: str | None, topic: str | None
+    graph: CompiledStateGraph,
+    db_path: Path,
+    session_id: str | None,
+    topic: str | None,
+    answer_type: str = "typed",
 ) -> Screen:
     """Study this topic / You choose: start a session, or go on to the next turn of this one.
 
@@ -325,6 +378,8 @@ def on_study(
         db_path: The tutor's database file.
         session_id: The tab's session, or ``None`` on the start screen.
         topic: The typed topic, or ``None`` for "You choose".
+        answer_type: "typed", "mc" or "mixed". Only a new session reads it:
+            it's chosen once per session.
 
     Returns:
         The question to answer, or the "doesn't cover this" message with the
@@ -333,7 +388,7 @@ def on_study(
     """
     try:
         if session_id is None:
-            session_id, note = start_session(graph, db_path, topic)
+            session_id, note = start_session(graph, db_path, topic, answer_type)
         else:
             # The reply wait_for_next expects at the "next" pause.
             note = resume_session(graph, db_path, session_id, {"stop": False, "topic": topic})
@@ -347,7 +402,7 @@ def on_study(
 
 
 def on_submit(
-    graph: CompiledStateGraph, db_path: Path, session_id: str, question: str, answer: str
+    graph: CompiledStateGraph, db_path: Path, session_id: str, question: str, answer: str | int
 ) -> Screen:
     """Submit: resume the paused session with your answer, and show its grade.
 
@@ -359,7 +414,7 @@ def on_submit(
         db_path: The tutor's database file.
         session_id: The tab's session, paused at the "answer" pause.
         question: The question on screen, kept above the grade.
-        answer: Your answer, as typed.
+        answer: Your answer, as typed, or the position of your pick.
 
     Returns:
         The grade, the passage and the choice of what's next. The start screen
@@ -371,7 +426,8 @@ def on_submit(
         return Screen(None, status=FREE_LIMIT)
     except SessionLost:
         return Screen(None, status=SESSION_LOST)
-    return screen_after(session_id, note, question, answer)
+    # A pick isn't text for the answer box: screen_after() reads it from the note.
+    return screen_after(session_id, note, question, answer if isinstance(answer, str) else "")
 
 
 def on_ask(
@@ -505,6 +561,9 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         # gr.State holds a value for this browser tab only, kept on the server:
         # here the session id. Two tabs are two separate sessions.
         session_state = gr.State(None)
+        # True while the question on screen is multiple choice, so Submit
+        # knows whether to read the answer box or the options.
+        is_mc_state = gr.State(False)
         gr.Markdown("# Study Tutor")
         # Two tabs: "Study", and "Grading report" (M3 concept "Measuring the
         # grader"). Each component created inside a "with gr.Tab(...)" block
@@ -519,6 +578,8 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 gr.Markdown("### Question")
                 question_text = gr.Markdown()
                 answer_box = gr.Textbox(label="Your answer", lines=4)
+                # Multiple choice: the 4 options, filled in by render().
+                option_radio = gr.Radio(label="Pick one", choices=[], visible=False)
                 submit_button = gr.Button("Submit", variant="primary")
 
             # The grade (or the message shown instead of one).
@@ -568,6 +629,13 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             # What to study: the same choice at the start and after every turn.
             with gr.Column() as choice_area:
                 choice_prompt = gr.Markdown(START_PROMPT)
+                # Chosen once per session, so it's hidden while one runs. The
+                # box keeps your choice for the next session.
+                answer_type_radio = gr.Radio(
+                    label="Questions",
+                    choices=[(label, answer_type) for answer_type, label in ANSWER_TYPES.items()],
+                    value="typed",
+                )
                 topic_box = gr.Textbox(label="Topic", placeholder="e.g. gradient descent")
                 with gr.Row():
                     study_button = gr.Button("Study this topic", variant="primary")
@@ -583,10 +651,12 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         # components, and Gradio updates only the boxes in that dict.
         everything = [
             session_state,
+            is_mc_state,
             status_text,
             question_area,
             question_text,
             answer_box,
+            option_radio,
             submit_button,
             result_text,
             passage_area,
@@ -595,6 +665,7 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             sample_radio,
             feedback_area,
             grade_radio,
+            grade_button,
             flag_radio,
             flag_note,
             book_answer_text,
@@ -603,6 +674,7 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             ask_button,
             choice_area,
             choice_prompt,
+            answer_type_radio,
             topic_box,
             stop_button,
         ]
@@ -615,12 +687,23 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             in it or click it); a plain value only sets the box's value.
             """
             in_session = screen.session_id is not None
+            is_mc = screen.options is not None
             return {
                 session_state: screen.session_id,
+                is_mc_state: is_mc,
                 status_text: gr.update(value=screen.status, visible=bool(screen.status)),
                 question_area: gr.update(visible=screen.question is not None),
                 question_text: screen.question or "",
-                answer_box: gr.update(value=screen.answer, interactive=screen.answering),
+                answer_box: gr.update(
+                    value=screen.answer, interactive=screen.answering, visible=not is_mc
+                ),
+                # (text, position) pairs: you see the text, Submit gets the position.
+                option_radio: gr.update(
+                    choices=[(text, i) for i, text in enumerate(screen.options or ())],
+                    value=screen.picked,
+                    interactive=screen.answering,
+                    visible=is_mc,
+                ),
                 submit_button: gr.update(
                     visible=screen.answering, interactive=True, value="Submit"
                 ),
@@ -642,7 +725,10 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                     choices=list(screen.grade_choices or ()),
                     value=None,
                     label=screen.grade_label,
+                    # Empty after a multiple-choice grade: only the flag is offered.
+                    visible=bool(screen.grade_choices),
                 ),
+                grade_button: gr.update(visible=bool(screen.grade_choices)),
                 flag_radio: gr.update(value=None),
                 flag_note: "",
                 book_answer_text: gr.update(
@@ -653,11 +739,12 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 ask_button: gr.update(interactive=True, value="Ask"),
                 choice_area: gr.update(visible=screen.choosing),
                 choice_prompt: NEXT_PROMPT if in_session else START_PROMPT,
+                answer_type_radio: gr.update(visible=not in_session),
                 topic_box: "",
                 stop_button: gr.update(visible=in_session),
             }
 
-        def study_topic(session_id: str | None, topic: str) -> dict:
+        def study_topic(session_id: str | None, topic: str, answer_type: str) -> dict:
             """Study this topic (or Enter in the box): refuse an empty topic, else study it."""
             if not topic.strip():
                 # gr.Warning shows a small notice on the page. A gr.update()
@@ -665,21 +752,33 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 # dict: it needs at least one box to "update".)
                 gr.Warning("Type a topic first, or press You choose.")
                 return {topic_box: gr.update()}
-            return render(on_study(graph, db_path, session_id, topic.strip()))
+            return render(on_study(graph, db_path, session_id, topic.strip(), answer_type))
 
-        def you_choose(session_id: str | None) -> dict:
+        def you_choose(session_id: str | None, answer_type: str) -> dict:
             """You choose: the tutor picks the next new passage."""
-            return render(on_study(graph, db_path, session_id, None))
+            return render(on_study(graph, db_path, session_id, None, answer_type))
 
         def lock_submit() -> dict:
-            """Grey out the answer box and Submit the moment Submit is clicked."""
+            """Grey out the answer and Submit the moment Submit is clicked."""
             return {
                 answer_box: gr.update(interactive=False),
+                option_radio: gr.update(interactive=False),
                 submit_button: gr.update(interactive=False, value="Grading…"),
             }
 
-        def submit_answer(session_id: str, question: str, answer: str) -> dict:
-            """Submit: refuse an empty answer, else grade it."""
+        def submit_answer(
+            session_id: str, question: str, answer: str, is_mc: bool, pick: int | None
+        ) -> dict:
+            """Submit: refuse an empty answer or no pick, else grade it."""
+            if is_mc:
+                # "is None", because 0 is a real pick: the first option.
+                if pick is None:
+                    gr.Warning("Pick an option first.")
+                    return {
+                        option_radio: gr.update(interactive=True),
+                        submit_button: gr.update(interactive=True, value="Submit"),
+                    }
+                return render(on_submit(graph, db_path, session_id, question, pick))
             if not answer.strip():
                 gr.Warning("Please type an answer first.")
                 # Undo lock_submit, so you can type it.
@@ -752,16 +851,21 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         # The wiring: which function each click calls, with which boxes'
         # values (inputs, in the function's argument order), and which boxes
         # its return value may change (outputs).
-        study_button.click(study_topic, inputs=[session_state, topic_box], outputs=everything)
-        topic_box.submit(study_topic, inputs=[session_state, topic_box], outputs=everything)
-        you_choose_button.click(you_choose, inputs=session_state, outputs=everything)
+        study_inputs = [session_state, topic_box, answer_type_radio]
+        study_button.click(study_topic, inputs=study_inputs, outputs=everything)
+        topic_box.submit(study_topic, inputs=study_inputs, outputs=everything)
+        you_choose_button.click(
+            you_choose, inputs=[session_state, answer_type_radio], outputs=everything
+        )
         stop_button.click(stop, inputs=session_state, outputs=everything)
         # Two steps, one after the other: lock_submit runs at once
         # (queue=False skips Gradio's queue of waiting clicks), so the button is
         # grey before grading starts; .then() runs submit_answer after it.
-        submit_button.click(lock_submit, outputs=[answer_box, submit_button], queue=False).then(
+        submit_button.click(
+            lock_submit, outputs=[answer_box, option_radio, submit_button], queue=False
+        ).then(
             submit_answer,
-            inputs=[session_state, question_text, answer_box],
+            inputs=[session_state, question_text, answer_box, is_mc_state, option_radio],
             outputs=everything,
         )
         grade_button.click(

@@ -17,7 +17,9 @@ from tutor.db import (
     list_questions,
     save_attempt,
     save_chapter,
+    save_mc_questions,
     save_questions,
+    supported_attempt_number,
 )
 from tutor.feedback import (
     FLAG_REASONS,
@@ -30,6 +32,7 @@ from tutor.feedback import (
 )
 from tutor.grading import Grade, GradedAnswer
 from tutor.ingest.pdf import Paragraph, Topic
+from tutor.mc import Option, PoolQuestion, grade_pick
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="partly correct")
 
@@ -207,3 +210,45 @@ def test_an_answer_to_the_sample_is_saved_as_sampled(
     correct_grade(conn, attempt_id, verdict, sampled=True)
     mark = get_mark(conn, attempt_id)
     assert (mark["agrees"], mark["your_verdict"], mark["sampled"]) == (agrees, yours, 1)
+
+
+# --- Multiple choice (M3 concept "Multiple-choice questions") ---------------------------
+
+
+def a_pick(conn: sqlite3.Connection) -> GradedAnswer:
+    """Save a multiple-choice question on the one passage, and answer it wrongly.
+
+    Args:
+        conn: A database from ``one_attempt()``.
+
+    Returns:
+        The graded pick.
+    """
+    passage_id = list_passages(conn)[0]["id"]
+    options = [Option(text="right", why_wrong=None)]
+    options += [Option(text=f"wrong {n}", why_wrong="because") for n in (1, 2, 3)]
+    save_mc_questions(conn, passage_id, [PoolQuestion("Which?", options, 0, "…")], "v")
+    return grade_pick(conn, list_questions(conn, passage_id)[-1], 1)
+
+
+def test_multiple_choice_grades_are_never_sampled_or_counted() -> None:
+    """Picks between typed answers don't shift which typed grade is the 4th."""
+    conn, question_id, _attempt_id = one_attempt()  # the 1st typed grade
+    picks = [a_pick(conn) for _ in range(4)]
+    assert not any(is_sampled(conn, pick) for pick in picks)
+    typed = more_attempts(conn, question_id, [True, True, True])  # the 2nd, 3rd and 4th
+    assert [is_sampled(conn, result) for result in typed] == [False, False, True]
+    with pytest.raises(ValueError, match="multiple choice"):
+        supported_attempt_number(conn, picks[0].attempt_id)
+
+
+def test_a_multiple_choice_grade_cant_be_corrected_but_its_question_can_be_flagged() -> None:
+    """There's no LLM judgement to correct; a wrong stored answer means a bad question."""
+    conn, _question_id, _attempt_id = one_attempt()
+    pick = a_pick(conn)
+    with pytest.raises(ValueError, match="flag the question"):
+        correct_grade(conn, pick.attempt_id, "correct")
+    assert get_mark(conn, pick.attempt_id) is None
+    question_id = list_questions(conn, list_passages(conn)[0]["id"])[-1]["id"]
+    flag_question(conn, question_id, "incorrect", None)
+    assert get_flag(conn, question_id)["reason"] == "incorrect"
