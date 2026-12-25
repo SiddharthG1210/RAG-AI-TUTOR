@@ -18,20 +18,23 @@ Code checks every quote against the passage. A question whose quote isn't found 
 ## The questions
 - Each of the 3 questions is about a different idea in the passage.
 - Ask why or how something works, or what follows from it, not just what something is called.
-- One question asks one thing, and it makes sense before the learner reads the options. No "Which of these is NOT…" and no "Which statement is true?".
+- One question asks one thing, and a learner could answer it before reading the options. Never "Which of the following…", "Which of these…" or "…is NOT…".
+- The question carries everything it needs. Name the thing you ask about: not "such a representation", "the two examples" or "as described", which point at words the learner can't see. Good: "Why does a small minibatch waste a GPU's power?" Weak: "What is the consequence described for small batches?"
 
 ## The answer
-One short sentence or phrase that answers the question correctly and completely. Say it in your own words: a learner who understood the idea should recognise it, not one who only remembers the book's wording.
+One short phrase or sentence, at most about 15 words, that answers the question correctly. Say it in your own words: a learner who understood the idea should recognise it, not one who only remembers the book's wording.
 
 ## The wrong options
-- Each one is a mistake a learner could really make about this idea: a mix-up with a nearby idea, cause and effect swapped, or a rule stretched too far. Never a joke, and never something obviously unrelated.
+- Each one is a mistake a learner could really make about this idea: a mix-up with a nearby idea, cause and effect swapped, or a rule stretched too far. Never a joke, and never something from an unrelated topic: a learner who only half understood the idea should be tempted by it.
 - Each one is clearly wrong according to the passage. If a careful reader could argue it's right, or partly right, write a different one.
 - The 3 are wrong in different ways, and none says the same as another or as the answer.
-- All 4 options have the same form and about the same length, so the answer doesn't stand out by being longer or more careful.
+- All 4 options have the same form and about the same length. Learners know the trick of picking the longest option, so make at least one wrong option as long as the answer or longer, and just as detailed.
 - Never "all of the above", "none of the above", or an option that refers to another one: code shuffles the options.
 
 ## Why each one is wrong
-For each wrong option, write one or two sentences for a learner who picked it: what the mistake is, and what is true instead. Use only what the passage says. Don't refer to options by letter or number.
+For each wrong option, write one or two sentences that teach a learner who picked it: what the mistake is, and what is true instead. State the fact itself, using only what the passage says. Never write "the passage says", "the passage doesn't mention" or anything else about the passage: that an idea isn't mentioned doesn't tell the learner why it's wrong. If you can't say why an option is wrong without that, write a different option. Don't refer to options by letter or number.
+- Good: "More data isn't the problem here: a small batch gives the GPU too little work to do at once."
+- Weak: "The passage doesn't mention accuracy."
 
 ## Earlier questions
 Sometimes the user message also lists questions already written for this passage. Don't repeat them or reword them. Ask about ideas they don't cover, or about the same idea from a clearly different angle.

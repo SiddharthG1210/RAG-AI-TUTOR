@@ -78,6 +78,18 @@ REFERS_TO_OPTIONS = re.compile(
 """An option about the other options ("all of the above"), which makes no sense
 once they're shuffled. The prompt forbids it; ``options_are_usable()`` checks."""
 
+CANT_STAND_ALONE = re.compile(
+    # "(?i:...)" ignores capitals inside the brackets only, so "NOT" outside
+    # them must be in capitals: the way a trick question writes it. A plain
+    # "not" ("Why is one GPU not enough?") is fine.
+    r"\bNOT\b"
+    r"|(?i:\bwhich\s+(?:\w+\s+)?of\s+(?:the\s+following|these)\b)"
+    r"|(?i:\bas\s+(?:described|mentioned|stated|discussed|explained)\b)"
+)
+"""A question you can't answer before reading its options ("Which of the
+following is NOT…"), or that points at words you can't see ("as described").
+The prompt forbids both; ``write_mc_questions()`` drops what still does it."""
+
 
 class WrongOption(BaseModel):
     """One wrong option: a mistake a learner could really make, and why it's wrong."""
@@ -260,8 +272,8 @@ def write_mc_questions(
 
     # 3. The checks. First cut "according to the passage" from each question,
     #    as for typed ones; then keep a question only if its quote is really
-    #    in the passage, it no longer mentions the passage, and its options
-    #    can be shown.
+    #    in the passage, it no longer mentions the passage, it makes sense on
+    #    its own, and its options can be shown.
     cut = [
         q.model_copy(update={"question": cut_source_phrase(q.question)})
         for q in question_set.questions
@@ -271,6 +283,7 @@ def write_mc_questions(
         for q in cut
         if quote_in_passage(q.quote, passage["text"])
         and not mentions_the_source(q.question)
+        and not CANT_STAND_ALONE.search(q.question)
         and options_are_usable(q)
     ]
 

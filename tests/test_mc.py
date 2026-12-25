@@ -26,6 +26,7 @@ from tutor.db import (
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import Prompt, strict_schema
 from tutor.mc import (
+    CANT_STAND_ALONE,
     MCQuestion,
     MCQuestionSet,
     WrongOption,
@@ -121,6 +122,26 @@ def test_options_are_usable(wrong: tuple[str, str, str], usable: bool) -> None:
     assert options_are_usable(an_mc_question(wrong=wrong)) is usable
 
 
+@pytest.mark.parametrize(
+    ("question", "stands_alone"),
+    [
+        # Two real questions from the first run of the prompt.
+        (
+            "Which of the following self-supervised tasks is NOT mentioned for image data?",
+            False,
+        ),
+        ("What is the primary goal of the fields that study causality as described?", False),
+        ("Which one of these needs labels?", False),
+        # An ordinary "not", and "which" without a list to choose from.
+        ("Why might a single GPU not be enough?", True),
+        ("Which noise does squared error loss assume?", True),
+    ],
+)
+def test_a_question_must_stand_on_its_own(question: str, stands_alone: bool) -> None:
+    """A question that needs its options, or words you can't see, is caught."""
+    assert (CANT_STAND_ALONE.search(question) is None) is stands_alone
+
+
 def test_the_shuffle_keeps_track_of_the_right_option() -> None:
     """Wherever the answer lands, correct_option points at it, and it reaches all 4 places."""
     rng = random.Random(7)
@@ -140,13 +161,13 @@ def test_the_shuffle_keeps_track_of_the_right_option() -> None:
 def test_only_questions_that_pass_every_check_are_saved(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A made-up quote and an unusable option each drop their question; the wording is cut."""
+    """A made-up quote and a question that needs its options are dropped; the wording is cut."""
     use(
         monkeypatch,
         [
             an_mc_question("According to the passage, why use probabilities?"),
             an_mc_question("Made up?", quote="Models never need data."),
-            an_mc_question("Bad option?", wrong=("None of the above", "No", "Never")),
+            an_mc_question("Which of these is right?"),
         ],
     )
     passage = list_passages(conn)[0]
@@ -284,3 +305,13 @@ def test_a_mixed_session_asks_multiple_choice_every_third_question() -> None:
     assert {type_for_turn("mc", n) for n in range(6)} == {"mc"}
     with pytest.raises(ValueError, match="isn't an answer type"):
         type_for_turn("essay", 0)
+
+
+def test_a_question_with_unusable_options_is_dropped(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing kept, nothing is saved: the study loop decides what comes next."""
+    use(monkeypatch, [an_mc_question(wrong=("None of the above", "No", "Never"))] * 3)
+    passage = list_passages(conn)[0]
+    assert write_mc_questions(conn, passage) == []
+    assert list_questions(conn, passage["id"]) == []
