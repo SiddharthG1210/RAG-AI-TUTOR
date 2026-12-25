@@ -28,7 +28,9 @@ from tutor.db import (
     list_passages,
     save_attempt,
     save_chapter,
+    save_mc_questions,
     save_questions,
+    skipped_passage_ids,
 )
 from tutor.grading import Grade, GradedAnswer
 from tutor.graph import nodes
@@ -41,6 +43,7 @@ from tutor.graph.build import (
 from tutor.graph.state import Context
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import UnusableAnswer
+from tutor.mc import Option, PoolQuestion
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="correct")
 SESSION = "session-1"
@@ -110,7 +113,11 @@ def fake_tools(
 
 
 def run(
-    conn: sqlite3.Connection, topic: str | None, replies: list[Any], notes: list[dict] | None = None
+    conn: sqlite3.Connection,
+    topic: str | None,
+    replies: list[Any],
+    notes: list[dict] | None = None,
+    answer_type: str | None = None,
 ) -> dict:
     """Play the caller: start a session, answer each pause with the next scripted reply, resume.
 
@@ -124,6 +131,7 @@ def run(
             "answer" pause, a ``{"stop": ..., "topic": ...}`` dict for each
             "next" pause.
         notes: If given, every note the pauses hand out is appended to it.
+        answer_type: "typed", "mc" or "mixed"; left out of the start if None.
 
     Returns:
         The final state.
@@ -135,7 +143,10 @@ def run(
     graph = build_graph()
     config = {"configurable": {"thread_id": SESSION}}
     context = Context(conn=conn, session_id=SESSION)
-    result = graph.invoke({"topic": topic}, config, context=context)
+    start = {"topic": topic}
+    if answer_type is not None:
+        start["answer_type"] = answer_type
+    result = graph.invoke(start, config, context=context)
     replies = list(replies)
     while "__interrupt__" in result:
         note = result["__interrupt__"][0].value
@@ -203,6 +214,7 @@ def test_every_name_a_route_returns_is_a_node() -> None:
         route_after_pick_question({"question_id": 12, "write_tries": 0}),
         route_after_pick_question({"question_id": None, "write_tries": 1}),
         route_after_pick_question({"question_id": None, "write_tries": 2}),
+        route_after_pick_question({"question_id": None, "write_tries": 2, "turn_type": "mc"}),
         route_after_wait_for_next({"stop": True}),
         route_after_wait_for_next({"stop": False}),
         route_after_wait_for_next({"stop": False, "book_question": "What is tagging?"}),
@@ -494,3 +506,117 @@ def test_moving_on_without_answering_the_sample_fails_loudly(
         run(conn, None, [*turns, STOP])
 
     assert conn.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 0
+
+
+# --- Multiple choice (M3 concept "Multiple-choice questions") ---------------------------
+
+
+def fake_mc_writer(monkeypatch: pytest.MonkeyPatch, steps: list[str], works: bool = True) -> None:
+    """Swap the MC writer for a fake that logs each write; option 2 (position 1) is right.
+
+    Args:
+        monkeypatch: pytest's fixture.
+        steps: The list it appends what it did to.
+        works: False to save nothing, as when no question passes its checks.
+    """
+
+    def fake_write(conn: sqlite3.Connection, passage: sqlite3.Row) -> list[PoolQuestion]:
+        steps.append(f"write mc {passage['id']}")
+        if not works:
+            return []
+        options = [
+            Option(text="A", why_wrong="not A"),
+            Option(text="B", why_wrong=None),
+            Option(text="C", why_wrong="not C"),
+            Option(text="D", why_wrong="not D"),
+        ]
+        questions = [PoolQuestion("Which?", options, 1, "much easier")]
+        save_mc_questions(conn, passage["id"], questions, "v")
+        return questions
+
+    monkeypatch.setattr(nodes, "write_mc_questions", fake_write)
+
+
+def test_a_multiple_choice_turn_needs_no_grading_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The options go out without the answer; the pick is graded in code, then explained."""
+    conn = passages()
+    steps: list[str] = []
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, steps)
+    fake_mc_writer(monkeypatch, steps)
+
+    final = run(conn, None, [2, STOP], notes, "mc")
+
+    # No "grade" step: the LLM grader was never called.
+    assert steps == [f"write mc {final['passage_id']}"]
+    assert notes[0] == {
+        "pause": "answer",
+        "question": "Which?",
+        "options": ["A", "B", "C", "D"],
+    }
+    shown = notes[1]["shown"]
+    assert (shown["kind"], shown["verdict"], shown["wrong"]) == ("graded", "incorrect", ["not C"])
+    assert shown["options"] == [
+        {"text": "A", "why_wrong": "not A", "picked": False},
+        {"text": "B", "why_wrong": None, "picked": False},
+        {"text": "C", "why_wrong": "not C", "picked": True},
+        {"text": "D", "why_wrong": "not D", "picked": False},
+    ]
+    assert (shown["grade_choices"], shown["ask_agreement"]) == ([], False)
+    assert get_question(conn, final["question_id"])["used"] == 1
+
+
+def test_a_mixed_session_asks_multiple_choice_third(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Typed, typed, mc, typed: each turn writes and grades its own kind."""
+    conn = passages(count=4)
+    steps: list[str] = []
+    fake_tools(monkeypatch, {}, steps)
+    fake_mc_writer(monkeypatch, steps)
+    replies = ["a", YOU_CHOOSE, "b", YOU_CHOOSE, 1, YOU_CHOOSE, "d"]
+    # The 4th answer is only the 3rd typed grade, so the sample doesn't ask yet.
+    run(conn, None, [*replies, STOP], None, "mixed")
+    one, two, three, four = (row["id"] for row in list_passages(conn))
+    assert steps == [
+        f"write {one}",
+        f"grade {one}",
+        f"write {two}",
+        f"grade {two}",
+        f"write mc {three}",
+        f"write {four}",
+        f"grade {four}",
+    ]
+
+
+def test_two_failed_mc_writes_fall_back_to_a_typed_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The passage isn't skipped: it gets a typed question in the same turn."""
+    conn = passages()
+    steps: list[str] = []
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, steps)
+    fake_mc_writer(monkeypatch, steps, works=False)
+
+    final = run(conn, None, ["an answer", STOP], notes, "mc")
+
+    passage_id = final["passage_id"]
+    assert steps == [
+        f"write mc {passage_id}",
+        f"write mc {passage_id}",
+        f"write {passage_id}",
+        f"grade {passage_id}",
+    ]
+    assert notes[0] == {"pause": "answer", "question": "Why?"}
+    assert skipped_passage_ids(conn) == set()
+
+
+def test_a_multiple_choice_question_can_be_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flag is saved, and the same pause comes back with the options still explained."""
+    conn = passages()
+    notes: list[dict] = []
+    fake_tools(monkeypatch, {}, [])
+    fake_mc_writer(monkeypatch, [])
+    flag = {"stop": False, "topic": None, "flag": {"reason": "incorrect", "note": None}}
+    run(conn, None, [0, flag, STOP], notes, "mc")
+    assert notes[2]["shown"]["flag"] == {"reason": "Incorrect", "note": None}
+    assert notes[2]["shown"]["options"] == notes[1]["shown"]["options"]

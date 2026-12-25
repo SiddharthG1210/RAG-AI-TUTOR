@@ -57,6 +57,18 @@ MC_REASONING = "low"
 """How hard gpt-oss thinks before writing. Its thinking tokens count toward
 the free-tier limits, so it starts at the typed question writer's setting."""
 
+ANSWER_TYPES: dict[str, str] = {
+    "typed": "Typed",
+    "mc": "Multiple choice",
+    "mixed": "Mixed",
+}
+"""What a study session can ask for: the id the study loop reads → the label
+the page shows."""
+
+MC_EVERY = 3
+"""In a mixed session, every 3rd question is multiple choice (PLAN.md ›
+Decisions › Answer type)."""
+
 GRADED_BY_CODE = "code"
 """What an MC attempt stores as its grading model: no LLM graded it."""
 
@@ -133,6 +145,29 @@ class PoolQuestion:
     options: list[Option]
     correct_option: int
     quote: str
+
+
+def type_for_turn(answer_type: str, answered: int) -> str:
+    """Decide whether a session's next question is typed or multiple choice.
+
+    Args:
+        answer_type: What the session asked for, one of ``ANSWER_TYPES``.
+        answered: How many questions you've answered in it so far.
+
+    Returns:
+        ``"typed"`` or ``"mc"``. A mixed session goes typed, typed, mc,
+        typed, typed, mc, and so on.
+
+    Raises:
+        ValueError: If ``answer_type`` isn't one of the three.
+    """
+    if answer_type not in ANSWER_TYPES:
+        raise ValueError(f"{answer_type!r} isn't an answer type: {list(ANSWER_TYPES)}.")
+    if answer_type != "mixed":
+        return answer_type
+    # answered + 1 is the next question's number: the 3rd, 6th, 9th … are MC.
+    # "%" is the remainder after dividing.
+    return "mc" if (answered + 1) % MC_EVERY == 0 else "typed"
 
 
 def options_are_usable(question: MCQuestion) -> bool:

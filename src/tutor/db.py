@@ -482,6 +482,24 @@ def passages_asked_in_session(conn: sqlite3.Connection, session_id: str) -> set[
     return {row["passage_id"] for row in rows}
 
 
+def count_session_attempts(conn: sqlite3.Connection, session_id: str) -> int:
+    """Count the questions you've answered so far in one study session.
+
+    A mixed session (M3 concept "Multiple-choice questions") uses it to tell
+    when the next multiple-choice question is due.
+
+    Args:
+        conn: An open connection.
+        session_id: The session's id, saved with each attempt.
+
+    Returns:
+        How many attempts carry that id; 0 at the start of a session.
+    """
+    return conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE session_id = ?", (session_id,)
+    ).fetchone()[0]
+
+
 def skipped_passage_ids(conn: sqlite3.Connection) -> set[int]:
     """Return the ids of every skipped passage.
 

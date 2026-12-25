@@ -2,7 +2,7 @@
 
 M1 concepts "The study loop: state, nodes, edges", "Conditional edges" and
 "Pausing for your answer"; M2 "Answers grounded in several passages"; M3
-"Capturing your feedback".
+"Capturing your feedback" and "Multiple-choice questions".
 ``StateGraph`` is LangGraph's builder. You tell it the state's shape
 (``State``) and the context's shape (``Context``), add each node under a
 name, and draw edges between the names. ``START`` and ``END`` are LangGraph's
@@ -20,6 +20,7 @@ rules: code is in charge).
 
             pick_question ─┬─ got one ──► ask_question → grades → show_results → wait_for_next
                            ├─ none, 1st try ─────► pick_question (write once more)
+                           ├─ none, 2nd try, MC ─► fall_back_to_typed → pick_question (M3)
                            └─ none, 2nd try ─────► skip_the_passage → pick_passage
 
             wait_for_next ─┬─ go on ─────────────► pick_passage (the next turn)
@@ -41,6 +42,7 @@ from tutor.graph.nodes import (
     MAX_WRITE_TRIES,
     ask,
     ask_book,
+    fall_back_to_typed,
     grade,
     not_covered,
     pick_passage,
@@ -96,15 +98,15 @@ def route_after_pick_passage(state: State) -> str:
 
 
 def route_after_pick_question(state: State) -> str:
-    """Choose what follows ``pick_question``: ask it, write the questions again, or skip.
+    """Choose what follows ``pick_question``: ask it, write again, try typed instead, or skip.
 
     Args:
         state: The state just after ``pick_question``; reads ``question_id``
-            and ``write_tries``.
+            and ``write_tries``, and ``turn_type`` (typed if missing).
 
     Returns:
-        The next node's name: ``"ask_question"``, ``"pick_question"`` or
-        ``"skip_the_passage"``.
+        The next node's name: ``"ask_question"``, ``"pick_question"``,
+        ``"fall_back_to_typed"`` or ``"skip_the_passage"``.
     """
     # 1. There's a question (question_id isn't None) → the node that asks it.
     if state["question_id"] is not None:
@@ -113,7 +115,13 @@ def route_after_pick_question(state: State) -> str:
     #    pick_question, which writes once more.
     elif state["write_tries"] < MAX_WRITE_TRIES:
         choice = "pick_question"
-    # 3. No question after MAX_WRITE_TRIES writes → the node that skips the passage.
+    # 3. No multiple-choice question after MAX_WRITE_TRIES writes → the node
+    #    that makes it a typed turn. That node resets write_tries, and the
+    #    turn is typed from then on, so this can't go round in circles.
+    elif state.get("turn_type") == "mc":
+        choice = "fall_back_to_typed"
+    # 4. No typed question after MAX_WRITE_TRIES writes → the node that skips
+    #    the passage.
     else:
         choice = "skip_the_passage"
     return choice
@@ -153,7 +161,8 @@ def build_graph() -> CompiledStateGraph:
 
     Returns:
         The compiled graph, with a checkpointer. Start a session with
-        ``graph.invoke({"topic": ...}, config, context=...)``, where ``config``
+        ``graph.invoke({"topic": ..., "answer_type": ...}, config,
+        context=...)`` (typed if ``answer_type`` is left out), where ``config``
         names its thread id, then resume each pause with
         ``graph.invoke(Command(resume=...), config, context=...)``.
     """
@@ -165,6 +174,7 @@ def build_graph() -> CompiledStateGraph:
     builder.add_node("show_results", show)
     builder.add_node("topic_not_covered", not_covered)
     builder.add_node("skip_the_passage", skip_passage)
+    builder.add_node("fall_back_to_typed", fall_back_to_typed)
     builder.add_node("wait_for_next", wait_for_next)
     builder.add_node("ask_the_book", ask_book)
     builder.add_node("save_feedback", save_feedback)
@@ -173,6 +183,7 @@ def build_graph() -> CompiledStateGraph:
     builder.add_conditional_edges("pick_question", route_after_pick_question)
     builder.add_edge("topic_not_covered", "wait_for_next")
     builder.add_edge("skip_the_passage", "pick_passage")
+    builder.add_edge("fall_back_to_typed", "pick_question")
     builder.add_edge("ask_question", "grades")
     builder.add_edge("grades", "show_results")
     builder.add_edge("show_results", "wait_for_next")

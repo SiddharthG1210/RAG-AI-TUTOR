@@ -32,6 +32,7 @@ from tutor.mc import (
     grade_pick,
     options_are_usable,
     shuffle_options,
+    type_for_turn,
     write_mc_questions,
 )
 from tutor.questions import Question
@@ -267,3 +268,19 @@ def test_a_typed_question_cant_be_graded_as_a_pick(conn: sqlite3.Connection) -> 
     save_questions(conn, passage_id, [typed], "v")
     with pytest.raises(ValueError, match="isn't multiple choice"):
         grade_pick(conn, next_unused_question(conn, passage_id), 0)
+
+
+def test_a_mixed_session_asks_multiple_choice_every_third_question() -> None:
+    """Typed, typed, mc, and round again; the other two session types never change."""
+    assert [type_for_turn("mixed", answered) for answered in range(6)] == [
+        "typed",
+        "typed",
+        "mc",
+        "typed",
+        "typed",
+        "mc",
+    ]
+    assert {type_for_turn("typed", n) for n in range(6)} == {"typed"}
+    assert {type_for_turn("mc", n) for n in range(6)} == {"mc"}
+    with pytest.raises(ValueError, match="isn't an answer type"):
+        type_for_turn("essay", 0)

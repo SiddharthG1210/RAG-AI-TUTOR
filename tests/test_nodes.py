@@ -95,6 +95,8 @@ def test_you_choose_picks_the_next_new_passage() -> None:
         "passage_id": ids[0],
         "write_tries": 0,
         "nothing_new": False,
+        # No answer type given: a typed turn, as before multiple choice.
+        "turn_type": "typed",
     }
 
 
@@ -120,6 +122,8 @@ def test_a_typed_topic_picks_the_best_search_result(monkeypatch: pytest.MonkeyPa
         "passage_id": ids[1],
         "write_tries": 0,
         "nothing_new": False,
+        # No answer type given: a typed turn, as before multiple choice.
+        "turn_type": "typed",
     }
     assert asked == ["classification"]
 
@@ -174,6 +178,8 @@ def test_no_passage_for_a_typed_topic_records_none(
         "passage_id": None,
         "write_tries": 0,
         "nothing_new": skip_both,
+        # No answer type given: a typed turn, as before multiple choice.
+        "turn_type": "typed",
     }
 
 
@@ -306,9 +312,13 @@ def test_show_packs_the_grade_and_the_passage_with_its_pages(
 
 def test_show_an_unsupported_grade_packs_the_message_instead() -> None:
     """An unsupported grade isn't packed; PLAN.md's message is, and the passage still is."""
-    _conn, runtime, ids = setup()
+    conn, runtime, ids = setup()
+    # A real question: show reads its type (typed or multiple choice).
+    save_questions(conn, ids[0], [a_question("Why?")], "v")
+    question_id = conn.execute("SELECT id FROM questions").fetchone()["id"]
     result = GradedAnswer(attempt_id=1, grade=GRADE, supported=False, reused=False)
-    shown = show({"passage_id": ids[0], "question_id": 1, "result": result}, runtime)["shown"]
+    state = {"passage_id": ids[0], "question_id": question_id, "result": result}
+    shown = show(state, runtime)["shown"]
     assert shown == {
         "kind": "no_support",
         "message": "I couldn't find support for this grade.",

@@ -16,7 +16,9 @@ writers in a row on purpose: ``ask_book`` fills ``book_answer`` and
 ``feedback`` and ``save_feedback`` clears it once saved. ``save_feedback``
 also rewrites ``result`` and ``shown`` after ``grade`` and ``show`` wrote
 them, so both always carry your final grade (M3 concept "Capturing your
-feedback").
+feedback"). ``pick_passage`` sets ``turn_type`` and ``write_tries``, and
+``fall_back_to_typed`` changes both when multiple choice didn't work out for
+the passage (M3 concept "Multiple-choice questions").
 
 The state keeps ids, not database rows. From the M1 concept "Pausing for your
 answer", LangGraph saves the state whenever the graph pauses, and its saver
@@ -46,6 +48,13 @@ class State(TypedDict):
     # Each key: who writes it → who reads it later.
     # The topic you typed, or None for "You choose" (you, at START → pick_passage).
     topic: str | None
+    # What the whole session asks: "typed", "mc" or "mixed" (you, at START →
+    # pick_passage). No node changes it. Left out, the session is typed.
+    # M3 concept "Multiple-choice questions".
+    answer_type: str
+    # What this turn asks: "typed" or "mc" (pick_passage, or
+    # fall_back_to_typed → pick_question, its routing function).
+    turn_type: str
     # The picked passage's id, or None when nothing is close enough to the
     # typed topic (pick_passage → its routing function, pick_question, show).
     passage_id: int | None
@@ -56,8 +65,9 @@ class State(TypedDict):
     # to 0 by pick_passage, plus 1 each time pick_question writes
     # (pick_question → its routing function, which allows 2 tries).
     write_tries: int
-    # Your answer, as typed (ask → grade).
-    answer: str
+    # Your answer (ask → grade): the text you typed, or for multiple choice
+    # the position of the option you picked, from 0 to 3.
+    answer: str | int
     # What grade_answer() handed back (grade → show). save_feedback replaces
     # it with a copy carrying your verdict, so it always holds the final grade.
     result: GradedAnswer
