@@ -115,7 +115,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
 
 <div class="wrap">
   <header>
-    <p class="eyebrow">RAG-AI-TUTOR · the code on test/check-m3, 26 December 2026 (checking M3’s “Done when” list)</p>
+    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/multiple-choice, 26 December 2026 (multiple-choice questions)</p>
     <h1>Study Tutor <span class="mark">Code Tree</span></h1>
     <p class="lede">Every file and every function, in plain words. Start with the chains to see which functions call which, then look anything up in the tree.</p>
     <div class="tools">
@@ -144,7 +144,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
     <p class="nomatch" id="nomatch" hidden>Nothing matches that word.</p>
   </section>
 
-  <footer>Drawn from the code on <code>test/check-m3</code>, 26 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
+  <footer>Drawn from the code on <code>feat/multiple-choice</code>, 26 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
 </div>
 
 <script>
@@ -187,6 +187,32 @@ const CHAINS = [
       ["mentions_the_source", "still mentions the passage, the text or the author? → dropped"],
       ["quote_in_passage", "keeps only questions whose quote is really in the passage"],
       ["save_questions", "the kept ones (0 to 3) → the passage’s pool"]
+    ]
+  },
+  {
+    title: "Writing multiple-choice questions",
+    when: "On a multiple-choice turn, when a passage’s pool of them is empty",
+    steps: [
+      ["write_mc_questions", "starts here with one passage row"],
+      ["load_prompt", "mc_writer.md + its version"],
+      ["list_questions", "earlier questions, typed ones too, so none is repeated or given away"],
+      ["complete_structured", "one LLM call → an MCQuestionSet: 3 questions, each with the answer and 3 wrong options"],
+      ["cut_source_phrase", "each question → the same question without “according to the passage”"],
+      ["quote_in_passage", "keeps only questions whose quote is really in the passage"],
+      ["mentions_the_source", "still mentions the passage, or can’t stand alone (“Which of the following…”)? → dropped"],
+      ["options_are_usable", "an empty, repeated or “all of the above” option? → dropped"],
+      ["shuffle_options", "the answer goes in at a random place → a PoolQuestion that remembers where"],
+      ["save_mc_questions", "the kept ones (0 to 3) → the passage’s multiple-choice pool"]
+    ]
+  },
+  {
+    title: "Grading a multiple-choice pick",
+    when: "When you pick an option on the page or in scripts/study.py; no LLM call",
+    steps: [
+      ["grade_pick", "starts here with a question row and the position of your pick"],
+      ["load_options", "the saved JSON → the 4 options; the pick must be one of them, and it’s right if its position is the stored one"],
+      ["tidy_answer", "the picked option’s text → lowercase, extra spaces removed"],
+      ["save_attempt", "the grade (correct or incorrect, with why your pick is wrong) → the attempts table, with “code” as its model"]
     ]
   },
   {
@@ -244,17 +270,19 @@ const CHAINS = [
   },
   {
     title: "A study session",
-    when: "uv run python scripts/study.py, or with --topic “gradient descent”",
+    when: "uv run python scripts/study.py, or with --topic “gradient descent” or --answers mixed",
     steps: [
       ["run_session", "a new session id; starts the graph, then at every pause prints what it handed out, reads what you type and resumes it"],
       ["build_graph", "the steps, their order, the forks and a checkpointer → a graph that can pause"],
-      ["pick_passage", "starts with {topic}: typed → search(), leaving out passages asked this session; none → next_new_passage(); adds passage_id (None if there’s none)"],
+      ["pick_passage", "starts with {topic, answer_type}: typed → search(), leaving out passages asked this session; none → next_new_passage(); adds passage_id (None if there’s none) and turn_type"],
+      ["type_for_turn", "called by pick_passage: the session’s answer type + how many you’ve answered → this turn is typed or mc (mixed: every 3rd is mc)"],
       ["route_after_pick_passage", "a passage → pick_question; None → topic_not_covered, which packs why as shown, then wait_for_next"],
-      ["pick_question", "next_unused_question(); an empty pool → write_questions() first; adds question_id (None if none passed) and write_tries"],
-      ["route_after_pick_question", "a question → ask_question; none after 1 write → pick_question again; none after 2 → skip_the_passage, then pick_passage"],
-      ["ask", "PAUSE 1: interrupt() hands the question out to run_session; on resume it returns your answer; adds answer"],
-      ["grade", "grade_answer(), then mark_question_used(); adds result"],
-      ["show", "pack_shown(): the verdict, what’s missing or wrong, the quotes, your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its pages; adds shown"],
+      ["pick_question", "next_unused_question() of the turn’s type; an empty pool → write_questions() or write_mc_questions() first; adds question_id (None if none passed) and write_tries"],
+      ["route_after_pick_question", "a question → ask_question; none after 1 write → pick_question again; none after 2 → skip_the_passage, then pick_passage (multiple choice: fall_back_to_typed)"],
+      ["fall_back_to_typed", "only when multiple choice failed twice: turn_type becomes typed, write_tries 0, then pick_question again"],
+      ["ask", "PAUSE 1: interrupt() hands the question (and any options) out to run_session; on resume it returns your answer, or your pick’s position; adds answer"],
+      ["grade", "grade_answer(), or grade_pick() for multiple choice, then mark_question_used(); adds result"],
+      ["show", "pack_shown(): the verdict, what’s missing or wrong, the quotes, every option with why it’s wrong (multiple choice), your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its pages; adds shown"],
       ["wait_for_next", "PAUSE 2: hands out shown (and book_answer, if you just asked the book), and asks “what next?”; on resume your reply sets topic, stop, book_question and feedback (on a sampled grade, only your answer to “Is this grade right?” is accepted)"],
       ["route_after_wait_for_next", "stop → END; a question for the book → ask_the_book; your grade or a flag → save_feedback; otherwise → pick_passage, for the next turn with the new topic"],
       ["ask_book", "runs the Ask the book chain on book_question → adds book_answer, then back to wait_for_next (PAUSE 2 again)"],
@@ -281,8 +309,8 @@ const CHAINS = [
     steps: [
       ["pack_shown", "called by show after the grade; reads the attempt’s mark and asks is_sampled()"],
       ["get_mark", "a sampled mark already on this attempt? → the question has been answered"],
-      ["is_sampled", "reused or unsupported → no; otherwise is its place among the supported attempts a multiple of 4? → shown’s ask_agreement"],
-      ["supported_attempt_number", "counts the supported attempts up to this one in the attempts table → 1, 2, 3, 4 …"],
+      ["is_sampled", "reused, unsupported or multiple choice → no; otherwise is its place among the supported typed attempts a multiple of 4? → shown’s ask_agreement"],
+      ["supported_attempt_number", "counts the supported typed attempts up to this one in the attempts table → 1, 2, 3, 4 …"],
       ["screen_after", "ask_agreement → the Screen gets sample_choices, and everything else waits (read_sample() in scripts/study.py)"],
       ["sample_choices", "the tutor’s verdict → three answers, its own labelled “Yes: … is right”"],
       ["wait_for_next", "on resume: a reply without “grade” → ValueError, the session stays paused; your pick → feedback"],
@@ -313,13 +341,13 @@ const CHAINS = [
     steps: [
       ["create_app", "checks the database and the key, builds the graph once, and mounts the page at / in a FastAPI app"],
       ["build_page", "the boxes and buttons, and which function each click calls"],
-      ["on_study", "Study this topic / You choose: no session yet → start_session(); otherwise resume_session() with the next topic"],
+      ["on_study", "Study this topic / You choose: no session yet → start_session(), with typed, multiple choice or mixed; otherwise resume_session() with the next topic"],
       ["start_session", "a new session id; runs the graph to its first pause"],
       ["_run", "opens a connection, invoke(), closes it → the pause note (None when the session ended)"],
-      ["screen_after", "the note → a Screen: the question to answer, or the grade, the passage and the choice of what’s next"],
-      ["on_submit", "Submit, greyed out until the grade shows: resume_session() with your answer"],
+      ["screen_after", "the note → a Screen: the question to answer (with any options), or the grade, the passage and the choice of what’s next"],
+      ["on_submit", "Submit, greyed out until the grade shows: resume_session() with your answer, or your pick’s position"],
       ["resume_session", "checks the session is still paused, then resumes it with your reply → the next note"],
-      ["result_markdown", "shown → the verdict, what’s missing, wrong or extra, and the quotes, as Markdown"],
+      ["result_markdown", "shown → the verdict, what’s missing, wrong or extra (or every option, explained), and the quotes, as Markdown"],
       ["on_ask", "Ask, greyed out while the book is searched: resume_session() with your question under “ask” → the same turn, plus the answer"],
       ["book_answer_markdown", "book_answer → your question, the answer and “From the book” with each section, page and quote, as Markdown"],
       ["on_feedback", "Save my grade / Flag, in the “Your feedback” section, or Send my answer to “Is this grade right?”: resume_session() with “grade” or “flag” → the same turn, with your grade or the flag under the verdict"],
@@ -339,7 +367,8 @@ const TREE = [
         { kind: "fn", sig: "get_settings()", say: "Reads the settings once and hands back that same copy every time after." }
       ]},
       { name: "db.py", what: "The database: makes the tables, and saves and reads rows with plain SQL.", items: [
-        { kind: "fn", sig: "connect(path)", say: "Opens the database file and makes any table that is missing." },
+        { kind: "fn", sig: "connect(path)", say: "Opens the database file and makes any table or newer column that is missing." },
+        { kind: "fn", sig: "add_missing_question_columns(conn)", say: "Gives an older questions table the columns multiple choice needs: type, options and correct_option." },
         { kind: "fn", sig: "save_chapter(conn, topics, passages)", say: "Saves a chapter’s topics and passages in one go: all of them or none." },
         { kind: "fn", sig: "list_topics(conn)", say: "Gives back every topic, in book order." },
         { kind: "fn", sig: "get_passage(conn, passage_id)", say: "Gives back one passage, with its section number and title." },
@@ -347,24 +376,27 @@ const TREE = [
         { kind: "fn", sig: "next_new_passage(conn)", say: "Gives back the first passage in book order that you haven’t been asked about or skipped." },
         { kind: "fn", sig: "save_skip(conn, passage_id, reason)", say: "Skips a passage for good, with the reason, so it’s never picked again." },
         { kind: "fn", sig: "passages_asked_in_session(conn, session_id)", say: "Gives back the ids of the passages you answered a question about in one study session." },
+        { kind: "fn", sig: "count_session_attempts(conn, session_id)", say: "Counts the questions you’ve answered so far in one study session." },
         { kind: "fn", sig: "skipped_passage_ids(conn)", say: "Gives back the ids of every skipped passage." },
         { kind: "fn", sig: "list_skipped_passages(conn)", say: "Gives back every skipped passage in book order, with its section, pages, reason, when it was skipped, and its text." },
         { kind: "fn", sig: "save_questions(conn, passage_id, questions, prompt_version)", say: "Adds checked questions to a passage’s pool, with the version of the prompt that wrote them." },
+        { kind: "fn", sig: "save_mc_questions(conn, passage_id, questions, prompt_version)", say: "Adds checked multiple-choice questions, with their options and which one is right, to a passage’s own pool of them." },
         { kind: "fn", sig: "list_questions(conn, passage_id)", say: "Gives back every question ever written for a passage, used or not." },
         { kind: "fn", sig: "get_question(conn, question_id)", say: "Gives back one question, by its id." },
-        { kind: "fn", sig: "next_unused_question(conn, passage_id)", say: "Gives back a passage’s oldest question not asked or flagged yet, or nothing when its pool is empty." },
+        { kind: "fn", sig: "next_unused_question(conn, passage_id, question_type)", say: "Gives back a passage’s oldest question of one type (typed unless you ask for mc) not asked or flagged yet, or nothing when that pool is empty." },
         { kind: "fn", sig: "mark_question_used(conn, question_id)", say: "Marks a question as asked, once its answer is graded, so it never comes back." },
         { kind: "fn", sig: "log_llm_call(conn, model, purpose, …)", say: "Writes down one LLM call: which model, what for, how many tokens, how many seconds." },
         { kind: "fn", sig: "save_attempt(conn, question_id, session_id, answer, …)", say: "Saves one graded answer: the answer, its grade, whether its quotes checked out, and the prompt version, model and settings." },
         { kind: "fn", sig: "find_attempt(conn, question_id, tidied_answer, …)", say: "The same-answer check: finds an earlier supported attempt with exactly this answer, prompt version, model and settings." },
         { kind: "fn", sig: "save_ask(conn, *, session_id, question, outcome, …)", say: "Saves one Ask the book question: how it ended, the answer with its citations, the ids shown, the searches and both prompt versions." },
         { kind: "fn", sig: "get_attempt(conn, attempt_id)", say: "Gives back one graded answer, by its id." },
+        { kind: "fn", sig: "attempt_question_type(conn, attempt_id)", say: "Says whether an attempt answered a typed or a multiple-choice question." },
         { kind: "fn", sig: "save_mark(conn, attempt_id, your_verdict, sampled)", say: "Saves your verdict on an attempt’s grade (or that you agree, with None), replacing any earlier mark; sampled marks your answer to “Is this grade right?”, and once set it stays." },
         { kind: "fn", sig: "find_marked_attempt(conn, question_id, tidied_answer)", say: "Your grade wins: finds an earlier attempt with exactly this answer that you gave your own grade, whatever prompt or model graded it." },
         { kind: "fn", sig: "get_mark(conn, attempt_id)", say: "Gives back the mark on one attempt, or nothing." },
         { kind: "fn", sig: "save_flag(conn, question_id, reason, note)", say: "Flags a question with a reason and a note, replacing any earlier flag." },
         { kind: "fn", sig: "get_flag(conn, question_id)", say: "Gives back the flag on one question, or nothing." },
-        { kind: "fn", sig: "supported_attempt_number(conn, attempt_id)", say: "Where a supported attempt falls among all supported attempts, in the order they were saved: 1st, 2nd, 3rd and on." },
+        { kind: "fn", sig: "supported_attempt_number(conn, attempt_id)", say: "Where a supported typed attempt falls among all of them, in the order they were saved: 1st, 2nd, 3rd and on." },
         { kind: "fn", sig: "sampled_grade_pairs(conn)", say: "Gives back every sampled grade as a pair: the tutor’s verdict and yours (the tutor’s again when you agreed)." },
         { kind: "fn", sig: "count_own_corrections(conn)", say: "Counts the grades you corrected yourself, outside the fixed sample." },
         { kind: "fn", sig: "count_flags_by_reason(conn)", say: "Counts the flagged questions for each flag reason." },
@@ -404,11 +436,24 @@ const TREE = [
         { kind: "fn", sig: "tidy_answer(answer)", say: "Lowercases an answer and tidies its spaces, for the same-answer check." },
         { kind: "fn", sig: "grade_answer(conn, question, answer, session_id)", say: "Gives back your grade for a repeated answer you corrected, or reuses the tutor’s grade, or makes one LLM call, checks the grade’s quotes, and saves the attempt." }
       ]},
+      { name: "mc.py", what: "Multiple choice: writes 3 checked questions for one passage, shuffles their options, and grades your pick in code.", items: [
+        { kind: "shape", sig: "WrongOption", say: "One wrong option and why it’s wrong, for a learner who picked it." },
+        { kind: "shape", sig: "MCQuestion", say: "One question as the LLM writes it: the quote first, then the question, the right answer and 3 wrong options." },
+        { kind: "shape", sig: "MCQuestionSet", say: "What one LLM call must return: exactly 3 MCQuestions." },
+        { kind: "shape", sig: "Option", say: "One of the 4 options as it’s saved and shown: its text, and why it’s wrong (nothing for the right one)." },
+        { kind: "shape", sig: "PoolQuestion", say: "A checked question with its 4 options in their final order, and the position of the right one." },
+        { kind: "fn", sig: "type_for_turn(answer_type, answered)", say: "Decides whether a session’s next question is typed or multiple choice; in a mixed session every 3rd one is." },
+        { kind: "fn", sig: "options_are_usable(question)", say: "Refuses options that are empty, repeated, mention the passage, or point at the others (“all of the above”)." },
+        { kind: "fn", sig: "shuffle_options(question, rng)", say: "Puts the right answer in a random place among the wrong options, and notes where it went." },
+        { kind: "fn", sig: "write_mc_questions(conn, passage, rng)", say: "Builds the messages, makes one LLM call, keeps the questions that pass the checks, shuffles their options, and saves them." },
+        { kind: "fn", sig: "load_options(question)", say: "Reads a question’s 4 options back from the database, in the order they’re shown." },
+        { kind: "fn", sig: "grade_pick(conn, question, pick, session_id)", say: "Grades your pick by comparing it with the right option, with no LLM call, and saves the attempt." }
+      ]},
       { name: "feedback.py", what: "Your feedback on a turn: your grade on its attempt, a flag with one of 4 reasons on its question, and “Is this grade right?” on every 4th grade.", items: [
         { kind: "fn", sig: "grade_choices(tutor_verdict, your_verdict)", say: "The verdicts the grade picker offers: every one except the grade now in force." },
-        { kind: "fn", sig: "is_sampled(conn, result)", say: "Is this grade in the grading report’s fixed sample? Only fresh grades whose quotes checked out count, and every 4th of those is." },
+        { kind: "fn", sig: "is_sampled(conn, result)", say: "Is this grade in the grading report’s fixed sample? Only fresh typed grades whose quotes checked out count, and every 4th of those is." },
         { kind: "fn", sig: "sample_choices(tutor_verdict)", say: "The answers to “Is this grade right?”: one per verdict, the tutor’s own meaning yes." },
-        { kind: "fn", sig: "correct_grade(conn, attempt_id, verdict, sampled)", say: "Checks your verdict and saves it as a mark (sampled, when it answers “Is this grade right?”); picking the tutor’s own verdict means you agree." },
+        { kind: "fn", sig: "correct_grade(conn, attempt_id, verdict, sampled)", say: "Checks your verdict and saves it as a mark (sampled, when it answers “Is this grade right?”); picking the tutor’s own verdict means you agree. Refuses a multiple-choice grade: flag the question instead." },
         { kind: "fn", sig: "flag_question(conn, question_id, reason, note)", say: "Checks the reason is one of the 4, trims the note, and saves the flag, so the question is never asked again." }
       ]},
       { name: "report.py", what: "The grading report: how often the tutor grades the way you would, from the fixed sample, and what you flagged.", items: [
@@ -501,15 +546,16 @@ const TREE = [
     folder: "src/tutor/graph/", note: "the study loop: one turn, step by step",
     files: [
       { name: "state.py", what: "What a turn carries from step to step, and the database connection every step can reach.", items: [
-        { kind: "shape", sig: "State", say: "The keys a turn carries: your topic, the passage’s id, the question’s id, how many times its questions were written, your answer, the grade, what the turn shows, why no passage was found, whether you chose to stop, a question for the book with what its answer shows, and your feedback waiting to be saved." },
+        { kind: "shape", sig: "State", say: "The keys a turn carries: your topic, what the session asks (typed, multiple choice or mixed) and what this turn does, the passage’s id, the question’s id, how many times its questions were written, your answer, the grade, what the turn shows, why no passage was found, whether you chose to stop, a question for the book with what its answer shows, and your feedback waiting to be saved." },
         { kind: "shape", sig: "Context", say: "Holds the open database connection and the session’s id, handed over with every call; every step reads them as runtime.context." }
       ]},
       { name: "nodes.py", what: "The steps of a turn: each reads the state, calls a tool, and returns its new keys.", items: [
-        { kind: "fn", sig: "pick_passage(state, runtime)", say: "Picks the passage: the closest one to your typed topic that isn’t skipped or already asked this session, or the next new one; None if there’s none." },
-        { kind: "fn", sig: "pick_question(state, runtime)", say: "Picks the passage’s next unused question, writing a pool first if it’s empty and counting the try; None if none passed." },
-        { kind: "fn", sig: "ask(state, runtime)", say: "Pause 1: hands the question out with interrupt(), and takes your answer back in when the graph is resumed." },
-        { kind: "fn", sig: "grade(state, runtime)", say: "Grades your answer, saving the session id with the attempt, then marks the question as asked." },
-        { kind: "fn", sig: "pack_shown(conn, passage_id, question_id, result)", say: "Packs what a graded turn shows: the verdict, what’s missing, wrong or extra, and the quotes (or “I couldn’t find support for this grade”), your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its section and pages." },
+        { kind: "fn", sig: "pick_passage(state, runtime)", say: "Picks the passage: the closest one to your typed topic that isn’t skipped or already asked this session, or the next new one; None if there’s none. Also settles whether the turn is typed or multiple choice." },
+        { kind: "fn", sig: "pick_question(state, runtime)", say: "Picks the passage’s next unused question of the turn’s type, writing a pool first if it’s empty and counting the try; None if none passed." },
+        { kind: "fn", sig: "fall_back_to_typed(state, runtime)", say: "Turns a multiple-choice turn into a typed one when no usable multiple-choice question could be written in 2 tries." },
+        { kind: "fn", sig: "ask(state, runtime)", say: "Pause 1: hands the question (and any options) out with interrupt(), and takes your answer back in when the graph is resumed." },
+        { kind: "fn", sig: "grade(state, runtime)", say: "Grades your answer (the LLM for a typed one, code for a pick), saving the session id with the attempt, then marks the question as asked." },
+        { kind: "fn", sig: "pack_shown(conn, passage_id, question_id, result)", say: "Packs what a graded turn shows: the verdict, what’s missing, wrong or extra, and the quotes (or “I couldn’t find support for this grade”), a multiple-choice question’s options with why each is wrong, your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its section and pages." },
         { kind: "fn", sig: "show(state, runtime)", say: "Packs what the turn shows after a grade, with pack_shown()." },
         { kind: "fn", sig: "not_covered(state, runtime)", say: "Packs “the material doesn’t cover this”, or “nothing new on it this session” when every close passage was already asked." },
         { kind: "fn", sig: "skip_passage(state, runtime)", say: "Saves a passage whose questions failed twice as skipped, so it’s never picked again, and logs a warning." },
@@ -520,9 +566,9 @@ const TREE = [
       { name: "build.py", what: "The wiring: which steps exist, in what order they run, and where the turn forks.", items: [
         { kind: "fn", sig: "route_after_pick_passage(state)", say: "After a passage is picked: on to pick_question, or to topic_not_covered when there’s none." },
         { kind: "fn", sig: "make_checkpointer()", say: "Makes the in-memory store where a paused graph’s state waits, allowed to rebuild Grade and GradedAnswer." },
-        { kind: "fn", sig: "route_after_pick_question(state)", say: "After a question is picked: ask it, write the questions once more, or skip the passage after 2 failed tries." },
+        { kind: "fn", sig: "route_after_pick_question(state)", say: "After a question is picked: ask it, write the questions once more, or after 2 failed tries skip the passage (or ask a typed question, if it was multiple choice)." },
         { kind: "fn", sig: "route_after_wait_for_next(state)", say: "After the pause at the end of a turn: END if you chose to stop, ask_the_book for a question, save_feedback for your grade or a flag, otherwise pick_passage for the next turn." },
-        { kind: "fn", sig: "build_graph()", say: "Adds the ten steps (pick_passage, pick_question, ask_question, grades, show_results, topic_not_covered, skip_the_passage, wait_for_next, ask_the_book, save_feedback), joins them with edges and the three forks, and compiles the graph with a checkpointer." }
+        { kind: "fn", sig: "build_graph()", say: "Adds the eleven steps (pick_passage, pick_question, ask_question, grades, show_results, topic_not_covered, skip_the_passage, fall_back_to_typed, wait_for_next, ask_the_book, save_feedback), joins them with edges and the three forks, and compiles the graph with a checkpointer." }
       ]},
       { name: "agent.py", what: "Ask the book’s agent loop: the LLM picks each next step (search again, or answer), code runs it, stops it at 3 searches, and writes the checked answer.", items: [
         { kind: "shape", sig: "AgentState", say: "The keys one Ask the book chat carries: the chat itself (messages), the ids of the passages shown, how many searches have run, your question, the answer and how it ended." },
@@ -542,18 +588,19 @@ const TREE = [
     files: [
       { name: "session.py", what: "Drives a study session from the page: the terminal’s resume loop, one pass per click.", items: [
         { kind: "shape", sig: "SessionLost", say: "The error raised when the page asks to resume a session the server doesn’t have, as after a restart." },
-        { kind: "fn", sig: "start_session(graph, db_path, topic)", say: "Makes a new session id and runs the graph to its first pause; gives back the id and that pause’s note." },
+        { kind: "fn", sig: "start_session(graph, db_path, topic, answer_type)", say: "Makes a new session id, says whether the session is typed, multiple choice or mixed, and runs the graph to its first pause; gives back the id and that pause’s note." },
         { kind: "fn", sig: "resume_session(graph, db_path, session_id, reply)", say: "Checks the session is still paused, resumes it with your reply, and gives back the next pause’s note, or nothing when it ended." },
         { kind: "helper", sig: "_config(session_id)", say: "LangGraph’s config naming the thread id the session is saved under." },
         { kind: "helper", sig: "_run(graph, db_path, session_id, graph_input)", say: "Runs the graph once on a connection of its own, closes it, and gives back the pause note it stopped at." }
       ]},
       { name: "ui.py", what: "The Gradio page: its boxes and buttons, what each click does, and what the screen shows.", items: [
-        { kind: "shape", sig: "Screen", say: "What the page shows after a click, as plain values: the session, a status line, the question and your answer, the grade, the passage, the book’s answer, the grade picker’s choices and title, the answers to “Is this grade right?”, and whether you can type or choose." },
+        { kind: "shape", sig: "Screen", say: "What the page shows after a click, as plain values: the session, a status line, the question and your answer (or the options and your pick), the grade, the passage, the book’s answer, the grade picker’s choices and title, the answers to “Is this grade right?”, and whether you can type or choose." },
         { kind: "fn", sig: "result_markdown(shown)", say: "Writes the grade as Markdown (the verdict, your grade and flag, then what’s missing, wrong or extra, and the quotes), or the message shown instead of one." },
+        { kind: "fn", sig: "option_line(option)", say: "Writes one multiple-choice option as a bullet after you’ve answered: right or wrong, whether you picked it, and why it’s wrong." },
         { kind: "fn", sig: "feedback_lines(shown)", say: "Writes your grade and the question’s flag as Markdown lines, if there are any." },
         { kind: "fn", sig: "book_answer_markdown(book_answer)", say: "Writes the book’s answer as Markdown: your question, the answer, and each citation’s section, page and quote; or the message instead." },
         { kind: "fn", sig: "screen_after(session_id, note, question, answer)", say: "Turns a pause note into a Screen: the question to answer, or the grade, the passage, the book’s answer and the choice of what’s next." },
-        { kind: "fn", sig: "on_study(graph, db_path, session_id, topic)", say: "Study this topic or You choose: starts a session, or resumes the paused one with the next topic." },
+        { kind: "fn", sig: "on_study(graph, db_path, session_id, topic, answer_type)", say: "Study this topic or You choose: starts a session, or resumes the paused one with the next topic." },
         { kind: "fn", sig: "on_submit(graph, db_path, session_id, …)", say: "Submit: resumes the session with your answer, and shows its grade and passage." },
         { kind: "fn", sig: "on_ask(graph, db_path, session_id, …)", say: "Ask: resumes the paused session with your question for the book, and shows the same turn with the cited answer added." },
         { kind: "fn", sig: "on_feedback(graph, db_path, session_id, …)", say: "Save my grade or Flag: resumes the paused session with your feedback, and shows the same turn with it saved." },
@@ -571,6 +618,7 @@ const TREE = [
     folder: "prompts/", note: "instructions for the LLM, kept out of the code",
     files: [
       { name: "question_writer.md", what: "What the question-writing LLM is told on every call: 3 questions, only from the passage, key points from the passage, quotes copied as whole sentences.", items: [] },
+      { name: "mc_writer.md", what: "What the LLM is told when it writes multiple-choice questions: the quote first, a question that stands on its own, one right answer, and 3 tempting wrong options with why each is wrong.", items: [] },
       { name: "grader.md", what: "What the grading LLM is told on every call: judge only from the passage, fill in quotes, missing, wrong and extras first, then decide the verdict.", items: [] },
       { name: "ask_book.md", what: "What the Ask the book LLM is told while searching: answer only from the book, search before answering, one idea per search, and use only what the searches return.", items: [] },
       { name: "ask_answer.md", what: "What the Ask the book LLM is told for the last call, the cited answer: only the passages, and how to cite them.", items: [] }
@@ -618,15 +666,16 @@ const TREE = [
       ]},
       { name: "study.py", what: "Study in the terminal, one turn after another, all kept in the real database.", items: [
         { kind: "fn", sig: "main()", say: "Opens the database and runs one session; prints “free limit reached” if Groq’s free tier runs out." },
-        { kind: "fn", sig: "run_session(conn, topic)", say: "Starts the graph with a new session id, then at every pause shows what it handed out, reads your reply and resumes it, until it ends." },
+        { kind: "fn", sig: "run_session(conn, topic, answer_type)", say: "Starts the graph with a new session id, then at every pause shows what it handed out, reads your reply and resumes it, until it ends." },
         { kind: "fn", sig: "read_answer(question)", say: "Prints the question and reads your answer, asking again if it’s empty." },
-        { kind: "fn", sig: "print_shown(shown)", say: "Prints what the turn shows: the grade, your grade and flag, and the passage, or the message shown instead." },
+        { kind: "fn", sig: "read_pick(question, options)", say: "Prints a multiple-choice question with its numbered options and reads your pick." },
+        { kind: "fn", sig: "print_shown(shown)", say: "Prints what the turn shows: the grade, a multiple-choice question’s options explained, your grade and flag, and the passage, or the message shown instead." },
         { kind: "fn", sig: "print_feedback(shown)", say: "Prints your grade and the question’s flag, if there are any." },
         { kind: "fn", sig: "pick_one(options, prompt)", say: "Prints numbered options and reads a number, asking again until it’s one of them." },
         { kind: "fn", sig: "print_book_answer(book_answer)", say: "Prints the answer to your question for the book, with its citations, or the message instead." },
         { kind: "fn", sig: "read_next(shown)", say: "Reads the next topic, Enter for “You choose”, “? your question” for the book, w for your grade, f to flag the question, or s to stop." },
         { kind: "fn", sig: "read_sample(shown)", say: "On every 4th grade, asks “Is this grade right?” first and reads the grade you’d give." },
-        { kind: "fn", sig: "parse_args()", say: "Reads the command-line options, like --topic." }
+        { kind: "fn", sig: "parse_args()", say: "Reads the command-line options, like --topic and --answers." }
       ]},
       { name: "ask.py", what: "Ask the book one question in the terminal, and see every step of the agent loop and the cited answer.", items: [
         { kind: "fn", sig: "main()", say: "Runs the loop on your question, then prints each step, the cited answer, and the LLM calls and tokens it used." },
@@ -653,17 +702,19 @@ const TREE = [
         { kind: "fn", sig: "print_report(report)", say: "Prints the agreement and the grade table lined up in columns (or how many sampled grades so far), your own corrections, and the flags by reason." },
         { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
       ]},
-      { name: "check_m3.py", what: "Checks M3’s “Done when” list on a copy of the database, printing PASS, FAIL or NOT BUILT YET for each goal.", items: [
+      { name: "check_m3.py", what: "Checks M3’s “Done when” list on a copy of the database, printing PASS or FAIL for each goal.", items: [
         { kind: "fn", sig: "main()", say: "Copies the database, runs the five goals in order, prints each result, and exits with 1 unless they all pass." },
         { kind: "fn", sig: "check_correction(conn)", say: "Corrects a graded answer, sends the same answer again, and expects your verdict back with no LLM call." },
         { kind: "fn", sig: "check_flag(conn)", say: "Flags a passage’s next question, resets its “used” marks, and expects the passage’s other questions back but never the flagged one." },
         { kind: "fn", sig: "check_report(conn)", say: "Tops the copy up to 10 sampled grades and checks the report built from them; also says how many the real database has." },
         { kind: "fn", sig: "check_regression_set()", say: "Counts the test answers in regrade.py’s set: at least 15 are needed." },
-        { kind: "fn", sig: "check_multiple_choice(conn)", say: "A stub that says NOT BUILT YET, until the concept “Multiple-choice questions” fills it in." },
+        { kind: "fn", sig: "check_multiple_choice(conn)", say: "Expects 10 multiple-choice questions to hold up, and answering them to make no LLM call." },
+        { kind: "fn", sig: "write_mc_on_copy(conn)", say: "Writes multiple-choice questions passage by passage, with real LLM calls, until 10 are kept." },
+        { kind: "fn", sig: "mc_problems(conn, question_id)", say: "Checks one saved question: its quote is in the passage, and a right and a wrong pick each get the right verdict." },
         { kind: "fn", sig: "report_problems(report)", say: "Lists what’s wrong with a report: its agreement, its 9 table cells, its 4 flag reasons, or the page’s text." },
         { kind: "fn", sig: "top_up_samples(conn, needed)", say: "Turns more attempts into sampled grades, real ones first, with every other one disagreeing with the tutor." },
         { kind: "fn", sig: "add_made_up_attempts(conn, count)", say: "Saves made-up graded answers in the copy, when it has too few real ones." },
-        { kind: "fn", sig: "newest_supported_attempt(conn)", say: "Finds the newest attempt whose grade’s quotes checked out." },
+        { kind: "fn", sig: "newest_supported_attempt(conn)", say: "Finds the newest typed attempt whose grade’s quotes checked out." },
         { kind: "fn", sig: "count_llm_calls(conn)", say: "Counts the token log’s rows, to prove a step made no LLM call." },
         { kind: "fn", sig: "print_result(goal, result)", say: "Prints one goal’s status, with what was seen under it." },
         { kind: "fn", sig: "parse_args()", say: "Reads the database’s path." }
