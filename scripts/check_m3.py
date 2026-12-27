@@ -427,8 +427,8 @@ def check_regression_set() -> Result:
     It only counts them, so it needs no database and no LLM call.
 
     Returns:
-        PASS at ``MIN_REGRESSION_ANSWERS`` or more. It fails until the M3
-        concept "Growing the regression set" adds about 10 answers.
+        PASS at ``MIN_REGRESSION_ANSWERS`` or more. M1 wrote 5 and
+        the M3 concept "Growing the regression set" added 10.
     """
     # Each question in the set carries several test answers: add them all up.
     count = sum(len(question.answers) for question in REGRESSION_SET)
