@@ -137,9 +137,196 @@ REGRESSION_SET = (
             ),
         ),
     ),
+    # M3 concept "Growing the regression set": 10 answers with real students' mistakes in
+    # mind, on questions the tutor wrote itself (key points included, word for word).
+    RegressionQuestion(
+        topic="1.2.4",
+        position=1,
+        text="How does gradient descent determine the direction in which to update a parameter?",
+        key_points=(
+            (
+                "It checks how the training set loss would change if the parameter is "
+                "perturbed slightly."
+            ),
+            "It selects the direction that lowers the loss.",
+            "It uses this change to adjust the parameter in that direction.",
+        ),
+        quote=(
+            "In brief, at each step, this method checks to see, for each parameter, "
+            "how that training set loss would change if you perturbed that parameter "
+            "by just a small amount. It would then update the parameter in the "
+            "direction that lowers the loss."
+        ),
+        answers=(
+            # Check + direction, own words.
+            RegressionAnswer(
+                "casual but right",
+                (
+                    "it nudges each parameter a tiny bit to see if the loss goes up or down, "
+                    "then moves that parameter whichever way makes the loss smaller"
+                ),
+                "correct",
+            ),
+            # The check is right, the direction is reversed.
+            RegressionAnswer(
+                "wrong direction",
+                (
+                    "it checks how the loss changes if you change each weight a little, and "
+                    "then moves in the direction where the loss goes up the most"
+                ),
+                "partly correct",
+            ),
+        ),
+    ),
+    RegressionQuestion(
+        topic="1.1",
+        position=3,
+        text="What are the typical steps involved in the training process?",
+        key_points=(
+            "Start with a randomly initialized model that cannot do anything useful",
+            "Grab some data such as audio snippets and labels",
+            "Tweak the knobs to improve performance on those examples",
+            "Repeat until the model performs well",
+        ),
+        quote="Start off with a randomly initialized model that cannot do anything useful.",
+        answers=(
+            # Three steps right, repeating is denied.
+            RegressionAnswer(
+                "one pass only",
+                (
+                    "you start with a random model, grab some data and tweak the knobs so it "
+                    "does better on it. you only do this once and then the model is ready"
+                ),
+                "partly correct",
+            ),
+        ),
+    ),
+    RegressionQuestion(
+        topic="1.1",
+        position=2,
+        text=(
+            "How does the learning algorithm use the dataset to improve the program’s performance?"
+        ),
+        key_points=(
+            "It uses the dataset to determine the best possible parameter values",
+            (
+                "Those values improve the performance of the program with respect to a "
+                "chosen performance measure"
+            ),
+        ),
+        quote=(
+            "Then we use the dataset to determine the best possible parameter values, "
+            "i.e., those that improve the performance of our program with respect to "
+            "a chosen performance measure."
+        ),
+        answers=(
+            # Goal right; it sets parameters, not code.
+            RegressionAnswer(
+                "right goal, wrong means",
+                (
+                    "it uses the dataset to rewrite the program's code by itself until it "
+                    "scores better on the performance measure"
+                ),
+                "partly correct",
+            ),
+        ),
+    ),
+    RegressionQuestion(
+        topic="1.1",
+        position=2,
+        text="What does the term “model” refer to once the parameters are fixed?",
+        key_points=(
+            "The fixed set of parameters defines a specific program",
+            "That program is called a model",
+        ),
+        quote="Once the parameters are fixed, we call the program a model.",
+        answers=(
+            # That's the model family.
+            RegressionAnswer(
+                "confused with family",
+                "the set of all the programs you could get by turning the knobs",
+                "incorrect",
+            ),
+        ),
+    ),
+    RegressionQuestion(
+        topic="1.3.1.2",
+        position=1,
+        text="What is the primary output of a classifier in a classification task?",
+        key_points=(
+            "The classifier outputs a predicted class assignment",
+            "It predicts to which category among a discrete set an example belongs",
+            "The output is not a numerical value as in regression",
+        ),
+        quote=(
+            "whereas in regression we sought a regressor to output a numerical value, "
+            "in classification we seek a classifier, whose output is the predicted "
+            "class assignment."
+        ),
+        answers=(
+            # Answers the question; the contrast with regression isn't asked.
+            RegressionAnswer(
+                "no contrast given",
+                "the category it thinks the example belongs to, out of a fixed set of classes",
+                "correct",
+            ),
+            # Class right; classes are a discrete set.
+            RegressionAnswer(
+                "right then wrong",
+                (
+                    "it outputs which class the example belongs to, and the class can be any "
+                    "value on a continuous scale"
+                ),
+                "partly correct",
+            ),
+        ),
+    ),
+    RegressionQuestion(
+        topic="1.3.1.2",
+        position=2,
+        text=(
+            "What does the magnitude of a predicted probability convey about a "
+            "classifier’s prediction?"
+        ),
+        key_points=(
+            (
+                "It indicates how certain the classifier is that the input belongs to the "
+                "predicted class."
+            ),
+            "A probability of 0.9 means the classifier is 90% sure of the prediction.",
+        ),
+        quote=(
+            "The magnitude of the probability for the predicted class conveys a "
+            "notion of uncertainty."
+        ),
+        answers=(
+            # Answers all that is asked; the 0.9 example isn't asked for.
+            RegressionAnswer(
+                "no example", "how confident the model is in its prediction", "correct"
+            ),
+            # Classic confusion of confidence with accuracy.
+            RegressionAnswer(
+                "accuracy mix-up",
+                (
+                    "it tells you the accuracy of the model, so 0.9 means it gets 90% of all "
+                    "images right"
+                ),
+                "incorrect",
+            ),
+            # The meaning is backwards.
+            RegressionAnswer(
+                "reversed",
+                "how uncertain it is, so the higher the number the less sure the classifier is",
+                "incorrect",
+            ),
+        ),
+    ),
 )
-"""The regression set: M1's five test answers, one of each kind PLAN.md names.
-The M3 concept "Growing the regression set" adds about 10 more."""
+"""The regression set. The first question holds M1's five test answers, one of each
+kind PLAN.md names. The other 10 answers come from the M3 concept "Growing the
+regression set": Claude wrote 40 answers the way a student would, noted the grade
+each should get, let the tutor grade them, then judged every grade and kept 10.
+The comment above each one says why it gets its grade."""
 
 ONE_WORD = ("hard", "easy")
 """The one-word change made to the set's first answer: "hard to optimize" becomes
