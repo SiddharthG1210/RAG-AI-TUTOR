@@ -34,6 +34,12 @@ Tables arrive milestone by milestone (PLAN.md › Data). This module has:
   here too, with ``sampled = 1``, and the grading report reads those rows.
 - **flags** (same concept): a question you flagged, with one of 4 reasons,
   one row per question. A flagged question leaves the pool.
+- **cards** (M4 concept "Scheduling with FSRS"): each studied passage's FSRS
+  card, one row per passage, replaced after every review. Its due date says
+  when the passage should come back.
+- **review_log** (same concept): one row per rating given to FSRS, never
+  changed afterwards. A card only shows where things stand now; the log
+  shows how it got there.
 """
 
 import json
@@ -47,6 +53,10 @@ from tutor.ingest.pdf import Paragraph, Topic
 # for type checkers and editors. tutor.questions imports this module, so
 # importing it back at run time would be a circular import.
 if TYPE_CHECKING:
+    from datetime import datetime
+
+    from fsrs import Card, Rating
+
     from tutor.ask import BookAnswer
     from tutor.grading import Grade
     from tutor.mc import PoolQuestion
@@ -192,6 +202,29 @@ CREATE TABLE IF NOT EXISTS flags (
     reason      TEXT    NOT NULL,
     note        TEXT,              -- what you typed, or NULL for no note
     flagged_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cards (
+    -- One card per studied passage: the passage's id is also this table's key.
+    passage_id INTEGER PRIMARY KEY REFERENCES passages(id),
+    -- The whole FSRS card as JSON (Card.to_json()): how strong your memory
+    -- of the passage is, its difficulty, its due date and its last review.
+    card       TEXT    NOT NULL,
+    -- The card's due date again, in a column of its own so SQL can sort and
+    -- filter on it, in UTC, e.g. '2026-12-28T13:19:21+00:00'. Every date here
+    -- has this same form, so comparing the texts compares the dates.
+    due        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_log (
+    id          INTEGER PRIMARY KEY,
+    passage_id  INTEGER NOT NULL REFERENCES passages(id),
+    rating      TEXT    NOT NULL,  -- what FSRS was told: 'Again', 'Hard' or 'Good'
+    reviewed_at TEXT    NOT NULL,  -- when, in UTC, in the same form as cards.due
+    -- The attempt the rating came from. UNIQUE: an attempt is rated at most
+    -- once, so counting one answer twice by mistake fails instead of quietly
+    -- moving the due date.
+    attempt_id  INTEGER NOT NULL UNIQUE REFERENCES attempts(id)
 );
 """
 
@@ -1062,6 +1095,111 @@ def get_flag(conn: sqlite3.Connection, question_id: int) -> sqlite3.Row | None:
         question is the normal case.
     """
     return conn.execute("SELECT * FROM flags WHERE question_id = ?", (question_id,)).fetchone()
+
+
+# --- Scheduling (M4 concept "Scheduling with FSRS") ------------------------------------
+
+
+def utc_text(moment: "datetime") -> str:
+    """Write a moment the one way the cards and review_log tables store it.
+
+    ``timespec="seconds"`` drops the fraction of a second, so every date has
+    the same length and form, and SQLite, which compares these dates as plain
+    text, puts them in the right order.
+
+    Args:
+        moment: A datetime in UTC, as FSRS uses.
+
+    Returns:
+        The moment as text, e.g. ``"2026-12-28T13:19:21+00:00"``.
+    """
+    return moment.isoformat(timespec="seconds")
+
+
+def get_card(conn: sqlite3.Connection, passage_id: int) -> sqlite3.Row | None:
+    """Return one passage's saved card, or None if it has none yet.
+
+    Args:
+        conn: An open connection.
+        passage_id: The passage.
+
+    Returns:
+        The card's row (``card``, its JSON, and ``due``), or ``None``: a
+        passage that hasn't been studied has no card.
+    """
+    return conn.execute("SELECT * FROM cards WHERE passage_id = ?", (passage_id,)).fetchone()
+
+
+def save_card(conn: sqlite3.Connection, passage_id: int, card: "Card") -> None:
+    """Save a passage's card, replacing the one it already has.
+
+    Unlike the other functions here, this one doesn't commit (make its change
+    permanent). A review writes two rows, the card and its line in the log,
+    and either both must be saved or neither. So the caller puts
+    ``save_card()`` and ``save_review()`` in one ``with conn:`` block, which
+    commits at the end, or undoes both if anything in it fails.
+
+    Args:
+        conn: An open connection.
+        passage_id: The passage the card belongs to.
+        card: The FSRS card to save.
+
+    Raises:
+        sqlite3.IntegrityError: If no passage has that id (the foreign key).
+    """
+    # The same upsert as save_mark(), keyed on the passage's id.
+    conn.execute(
+        "INSERT INTO cards (passage_id, card, due) VALUES (?, ?, ?) "
+        "ON CONFLICT (passage_id) DO UPDATE SET card = excluded.card, due = excluded.due",
+        (passage_id, card.to_json(), utc_text(card.due)),
+    )
+
+
+def save_review(
+    conn: sqlite3.Connection,
+    passage_id: int,
+    rating: "Rating",
+    reviewed_at: "datetime",
+    attempt_id: int,
+) -> None:
+    """Add one line to the review log: the rating a passage got, when, and from which attempt.
+
+    It doesn't commit, for the reason in ``save_card()``: the caller saves
+    both in one ``with conn:`` block.
+
+    Args:
+        conn: An open connection.
+        passage_id: The passage that was reviewed.
+        rating: The rating FSRS was given.
+        reviewed_at: When, in UTC: the same moment FSRS was given.
+        attempt_id: The attempt the rating came from.
+
+    Raises:
+        sqlite3.IntegrityError: If the attempt already has a line in the log
+            (UNIQUE), or no passage or attempt has that id (the foreign keys).
+    """
+    # Rating is an enum: a fixed set of named values. .name is the name as
+    # text, e.g. "Hard", which reads better in the table than FSRS's number 2.
+    conn.execute(
+        "INSERT INTO review_log (passage_id, rating, reviewed_at, attempt_id) VALUES (?, ?, ?, ?)",
+        (passage_id, rating.name, utc_text(reviewed_at), attempt_id),
+    )
+
+
+def list_reviews(conn: sqlite3.Connection, passage_id: int) -> list[sqlite3.Row]:
+    """List one passage's lines in the review log, oldest first.
+
+    Args:
+        conn: An open connection.
+        passage_id: The passage.
+
+    Returns:
+        One row per rating (``rating``, ``reviewed_at``, ``attempt_id`` …);
+        an empty list if it was never rated.
+    """
+    return conn.execute(
+        "SELECT * FROM review_log WHERE passage_id = ? ORDER BY id", (passage_id,)
+    ).fetchall()
 
 
 # --- The grading report (M3 concept "Measuring the grader") ----------------------------

@@ -21,6 +21,9 @@ dependencies = [
     # Runs the bge-small embedding model on ONNX Runtime, without PyTorch
     # (M1 concept "Embeddings and vector search"). Apache-2.0. Brings NumPy.
     "fastembed>=0.9.0",
+    # Works out when each passage should come back: the FSRS spaced-repetition
+    # scheduler (M4 concept "Scheduling with FSRS"). MIT.
+    "fsrs>=6.3.4",
     # Builds the study page in Python: text boxes, buttons, and the function
     # each click calls (M1 concept "API and UI"). Apache-2.0.
     "gradio>=6.30.0",
