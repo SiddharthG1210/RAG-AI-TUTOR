@@ -33,10 +33,10 @@ This file is the complete build plan, from setup (M0) to the shareable v1 (M7): 
 |---|---|---|
 | Topic | The smallest numbered heading above a passage, read from the PDF's bookmarks | About 20 topics in chapter 1. The Summary and Exercises sections are skipped |
 | Passage | 120–350 words of whole paragraphs, never crossing a topic boundary | Stores its topic and page range. The cap of 350 keeps nearly every passage inside the embedding model's limit of 512 tokens (about 380 words of plain prose). The model drops anything past the limit, header included, so search can't see the end of a longer passage, though its stored text stays whole; the ingest command lists every such passage (chapter 1 has one, 15 tokens over). Edge cases, decided in the M1 concept "Chunking": a paragraph split by a page break is glued back first; a short last passage borrows paragraphs from the one before it; a topic under 120 words stays one short passage, listed in the ingest summary; a single paragraph over 350 words stops the ingest, and splitting it at a sentence end is written when a chapter first needs it |
-| Reviews | A new question from the same passage, taken from a pool of 3 | The scheduled item (the FSRS card) is the passage. One LLM call writes 3 questions the first time a passage is studied, and the pool is refilled when it runs out, with the passage's earlier questions sent along so they aren't repeated. A session asks only one question per passage: a topic typed again in the same session moves on to its next-best passage, and when every close passage has been asked, the tutor says there's nothing new on it this session. Questions are never written in advance for the whole book |
+| Reviews | A new question from the same passage, taken from a pool of 3 | The scheduled item (the FSRS card) is the passage. One LLM call writes 3 questions the first time a passage is studied, and the pool is refilled when it runs out, with the passage's earlier questions sent along so they aren't repeated. A passage is asked at most once per study day (until the M4 concept "New and Review", once per session): a topic typed again moves on to its next-best passage, and when every close passage has been asked, the tutor says there's nothing new on it for now. Questions are never written in advance for the whole book |
 | Extra facts in an answer | Grade only what the question asks | Extras the passage doesn't cover get a note and no penalty. Extras that contradict it count as errors |
 | "Grade is wrong" | You pick the right grade | Your grade is used for scheduling and for repeated answers. The grading report counts it apart, as a grade you corrected outside the sample: its agreement figure and grade table come only from a fixed sample of grades (How the tutor behaves › Measuring the grader). Decided in M3 "Capturing your feedback": after "I couldn't find support for this grade" the same picker is offered as "Give your grade", so that turn still gets a grade. One mark per answer and one flag per question; a second choice replaces the first, and picking the tutor's own verdict again takes your correction back |
-| Grades on flagged questions | **Proposed:** a flagged question's attempts don't count for scheduling or weak topics | A question flagged "not answerable from the passage" or "incorrect" says more about the question than about you, so an "incorrect" on it shouldn't bring the passage back sooner or mark its topic weak. The alternative: they count like any other, and only your own grade can soften them. Confirm before M4 |
+| Grades on flagged questions | An answer to a flagged question, typed or MC, doesn't count for scheduling or weak topics | Decided in M4 "Scheduling with FSRS". A flag says something about the question, not about your memory, so an "incorrect" on it shouldn't bring the passage back sooner or mark its topic weak. FSRS gets no rating, and the same goes for a turn with no grade (the tutor's quotes failed and you gave no grade of your own). On a review the passage stays due, so it comes back the next study day with a different question. On a first study its new card is still saved, already due, so it comes back the same way. Without a card it would be lost, because a passage stops counting as new once a question about it was asked |
 | Answer type | Typed and multiple choice | MC arrives in M3. Chosen once, when a session starts: typed (the default), MC or mixed (every third question is MC). MC is graded in code, with no LLM call. Those grades are never sampled for the grading report, and "Grade is wrong" doesn't apply to them, because there's no LLM judgement to measure or correct: a wrong stored answer means a bad question, so you flag it |
 | Weak topic | Low recent score | At least 3 answers, and the average of the last 5 is below 0.6 (correct = 1, partly = 0.5, incorrect = 0; MC: 1 or 0) |
 | Ask the book | An agent with one tool, `search_book(query)`, used after a grade | The LLM decides what to search for, at most 3 searches. Code runs each search, and the answer must cite its passages with quotes that code checks. Up to 4 LLM calls per question, only when you use it. Arrives in M2 |
@@ -46,9 +46,11 @@ This file is the complete build plan, from setup (M0) to the shareable v1 (M7): 
 | Vector store | No vector database: passage vectors are stored in SQLite, and search is a NumPy cosine against every passage | Checking every vector takes about a millisecond even for the whole book (about 2,000 passages); a vector database only pays off at hundreds of thousands of vectors. Only `search()` touches the vectors, so a database can replace its inside later without changing anything else. Chroma is planned as an optional extra after v1.0.0, to learn a vector database's API (Roadmap › After v1.0.0) |
 | UI | Gradio, mounted inside FastAPI | Decided in M1 "API and UI". The page is written in Python, and Hugging Face Spaces (the proposed M7 host) runs Gradio natively. Its buttons call Python functions in the server directly, so FastAPI has no study routes: it hosts the page, and later the progress page (M6) and demo mode (M7). The page shows one turn at a time. Apache-2.0 |
 | Python environment | uv | Installs the packages and keeps a lockfile (`uv.lock`), so this machine and CI install exactly the same versions |
-| FSRS ratings | **Proposed:** typed: correct → Good, partly → Hard, incorrect → Again. MC: correct → Hard, wrong → Again | MC counts for less, because recognising an answer is easier than recalling it. A side effect to weigh: in FSRS, Hard raises the passage's difficulty and only Easy lowers it (this mapping never gives Easy), so frequent MC answers would shorten its typed-review intervals. The alternative: MC wrong → Again, MC right → no FSRS update, because recognising an answer doesn't prove you can recall it. Confirm before M4 |
-| Daily review cap | **Proposed:** no cap | "You choose" asks due reviews before anything new (How the tutor behaves › What "You choose" picks), so after a break a session can be nothing but reviews: with 25 passages overdue, no new passage comes until all 25 are done. That's normal in spaced-repetition apps, and many of them cap reviews per day (for example at most 20) so a comeback session isn't overwhelming. Confirm before M4 |
-| Questions on a passage's first study | **Proposed:** a second pass at the end of each topic: question 1 of every passage in the topic, then question 2 of every passage (for 2 passages: P1·q1, P2·q1, P1·q2, P2·q2) | A grade covers only what its question asked, but FSRS schedules the whole passage, so a correct answer on one idea pushes back ideas that were never tested (with FSRS's default settings, a first Good brings the passage back in about 3 days). Other passages sit between a passage's two questions, so the second isn't answered from what you read moments ago. It costs about twice the graded answers on a first run: chapter 1 would need about 100 instead of 49. The alternative is what Reviews says now: one question per passage per session. Confirm before M4 |
+| FSRS ratings | Typed: correct → Good, partly correct → Hard, incorrect → Again. MC: right → Hard, wrong → Again. Easy is never given | Decided in M4 "Scheduling with FSRS". Partly correct is Hard because you still remembered part of the idea: Again would nearly wipe out the passage's earlier correct answers (a 46-day gap becomes 3 days, against 116 with Hard). A right MC pick counts for less than a correct typed answer, because recognising an answer is easier than recalling it. It still has to update the card: with no update the passage would stay due, and come back the next study day even though you got it right. The cost: Hard raises the passage's difficulty and only Easy lowers it, so frequent MC answers shorten its later typed-review gaps |
+| Daily review cap | None | Decided in M4 "Scheduling with FSRS". Spaced-repetition apps often cap reviews per day, so that a pile after a break doesn't block everything else. Here the pile never blocks anything: New passage stays open (next row), and you can stop reviewing at any point |
+| New passages and reviews | Two buttons on one page. **New passage** asks the next passage you've never been asked about. **Review** asks the waiting ones, oldest due date first, and shows how many are waiting. Both use the same database | Decided in M4 "Scheduling with FSRS", after simulating students. One button that asks every due review first blocks new passages: after 30 days at 10 questions a day and then 2 weeks off, about 65 reviews came before the next new passage. The risk of two buttons is never pressing Review: such a student remembered 31–56% of chapter 1 after 45 days, against about 94% for one who reviewed. So while more than 20 reviews are waiting, every second question under New passage is a review, which raises that to 39–61%. Locking New passage above 20 would raise it to 80–88%, but it blocks as long as the single button does. One database, because both buttons need the same questions, grades, corrections and flags |
+| Study days | FSRS counts in study days, not hours. A study day starts at 4 am, and everything in it counts as the same moment | Decided in M4 "Scheduling with FSRS". FSRS rounds the time between two reviews down to whole days, so a review 22 hours after the last one counts as the same day and earns almost nothing (in one test, the next gap was 1 day instead of 5). Starting at 4 am keeps a late-night session in one day |
+| Questions on a passage's first study | One, like on any other day | Decided in M4 "Scheduling with FSRS". A grade covers only what its question asked, but FSRS schedules the whole passage, so a correct answer also pushes back ideas that weren't tested. That's acceptable because the passage soon comes back with a different question: after 1 or 2 days, then after about 11 if you get it right. A second question on the first day would break the limit of one per passage per study day, and double the graded answers on a first run (about 100 instead of 49 for chapter 1) |
 | Mix-up follow-ups | **Proposed:** one single-passage question per topic of the pair, each about what makes that topic different | This keeps the single-passage rule. Confirm before M5 |
 | Sharing (M7) | **Proposed:** a live demo on Hugging Face Spaces (free CPU) in demo mode, preloaded with every chapter that passed its checks, with a demo video as the backup | Confirm before M7 |
 
@@ -76,7 +78,7 @@ This file is the complete build plan, from setup (M0) to the shareable v1 (M7): 
   - Both texts are normalized first: Unicode NFKC (which turns PDF ligatures like "ﬁ" into "fi"), lowercase, straight quotes, words split across lines rejoined, and whitespace collapsed. Then the quote must appear exactly.
   - It's never a fuzzy match, because inserting one "not" into a real quote still scores about 95% similar. It never compares meaning either, because a made-up line that only sounds similar must fail. If fewer than 90% of questions pass, look at the failures before loosening the rule.
   - The check proves the quote is in the passage, not that it supports the question or the grade. Flags (M3) catch those.
-  - If none of a passage's 3 questions pass, the LLM writes them once more, and a second failure skips the passage for good: the skip is saved, so neither "You choose" nor a typed topic picks it again, and the skipped passages can be listed to see what went wrong with them. An LLM answer that can't be used at all (it broke the schema, or came back empty) counts as a failed try too.
+  - If none of a passage's 3 questions pass, the LLM writes them once more, and a second failure skips the passage for good: the skip is saved, so neither a button nor a typed topic picks it again, and the skipped passages can be listed to see what went wrong with them. An LLM answer that can't be used at all (it broke the schema, or came back empty) counts as a failed try too.
   - If a grade's quotes fail, the tutor says "I couldn't find support for this grade".
 - **Questions never mention the passage:** you see only the question, never the passage it came from, so "According to the passage, why…" reads oddly. The prompt forbids it, but the LLM still wrote it in about 4 of 10 questions, and two prompt wordings, reasoning "medium" and gpt-oss-120b didn't change that. So code checks it, before the quote check:
   - A phrase that only points at the passage ("according to the passage", "as described in the passage") is cut. The question still asks the same thing, so its key points and quote still fit.
@@ -89,7 +91,7 @@ This file is the complete build plan, from setup (M0) to the shareable v1 (M7): 
 - **Pausing for your answer:** the study loop is split across web requests.
   - "Start" runs the graph until it pauses, saves the state and returns the question.
   - "Answer" loads the state and resumes from the same spot.
-  - The loop pauses twice per question: for your answer, and after the grade until you choose what's next: a topic, "You choose", or Stop. It's the same choice as at the start, so a new topic can follow any turn. "Grade is wrong", "Flag" and Ask the book happen during the second pause, so scheduling always uses your final grade.
+  - The loop pauses twice per question: for your answer, and after the grade until you choose what's next: a topic, New passage, Review, or Stop (until the M4 concept "New and Review", one "You choose" button stands in for New passage and Review). It's the same choice as at the start, so a new topic can follow any turn. "Grade is wrong", "Flag" and Ask the book happen during the second pause, so scheduling always uses your final grade.
   - A topic the material doesn't cover doesn't end the session: the second pause asks for another one.
   - What each pause hands out carries everything the caller shows: the question at the first pause; at the second, the grade and the passage, or the message shown instead of a grade. No step of the loop prints, because in the web server a print only reaches the server's console, never the page. So the page and the terminal show the same thing, and neither reads the loop's state.
   - On resume, LangGraph re-runs the paused node from its start. So a node that pauses does nothing before it calls `interrupt()`: a database write or an LLM call placed there would happen twice.
@@ -101,11 +103,15 @@ This file is the complete build plan, from setup (M0) to the shareable v1 (M7): 
   - Each passage is embedded with its section number and title in front (for example "1.3.1.2 Classification"), so a passage that says "this method" still carries its context. The stored text, which the quote check uses, stays unchanged.
   - Picking a topic from the list uses plain SQL.
   - If even the closest passage is too far away, the tutor says "the material doesn't cover this". The cut-off is tuned in M1 "Embeddings and vector search" with off-topic queries ("pizza recipes") and with topics chapter 1 only mentions without explaining (attention, GANs, GPUs). A cut-off measures closeness, not coverage, so the second kind shows where it falls short.
-- **What "You choose" picks,** in this order:
-  1. due reviews, most overdue first (from M4)
-  2. follow-ups on active mix-ups (from M5)
-  3. weak topics (from M5)
-  4. the next new passage, in book order (from M1)
+- **What the two buttons pick** (from the M4 concept "New and Review"; until then, one "You choose" button asks the next new passage):
+  - **New passage:** the next passage you've never been asked about, in book order. While more than 20 reviews are waiting, each new passage that study day needs one review that day, so every second question is a review. It's counted by day, so restarting a session doesn't avoid it, and reviews you already did that day count.
+  - **Review,** in this order:
+    1. due reviews, oldest due date first (four other orders were simulated, and none was better overall)
+    2. follow-ups on active mix-ups (from M5)
+    3. weak topics (from M5)
+  - **One list** gives both the number on the Review button and the due reviews behind it, so they can't disagree. Skipped passages and those already asked that study day aren't in it.
+  - **Once per study day:** a passage is never picked twice on the same study day, by a button or a typed topic. If it's open in two tabs, only the first answer counts for scheduling.
+  - **Nothing to ask:** Review says when the next review is due, and New passage says that every passage has been studied.
 - **Ask the book** (from M2):
   - During the pause after a grade, you can type a question about the material.
   - An agent answers it. The LLM gets your question and one tool, `search_book(query)`, and decides what to search for, at most 3 times. Code runs each search (the same search as a typed topic) and hands back the passages with their ids.
@@ -199,16 +205,17 @@ The steps inside each diagram are lettered.
 ```
                                                     TECH             WHEN
   a. Pick the answer type: typed / MC / mixed ..... Gradio           M3
-     Type a topic, or click "You choose" .......... Gradio           M1
+     Type a topic, or click New passage ........... Gradio           M1
+     or Review .................................... Gradio           M4
      │
      ▼
   b. Pick a passage
      • typed topic -> the most similar passages ... bge + NumPy      M1
        (nothing close enough -> "the material doesn't cover this")
-     • "You choose" -> due reviews first .......... fsrs + SQLite    M4
-                    -> mix-up follow-ups, weak .... SQLite           M5
-                       topics
-                    -> else the next new passage .. SQLite           M1
+     • New passage -> the next in book order ...... SQLite           M1
+       (over 20 waiting: every 2nd is a review) ... fsrs + SQLite    M4
+     • Review -> due reviews, oldest first ........ fsrs + SQLite    M4
+              -> mix-up follow-ups, weak topics ... SQLite           M5
      │
      ▼
   c. Get a question about that passage
@@ -238,8 +245,8 @@ The steps inside each diagram are lettered.
      Save the attempt ............................. SQLite           M1
      │
      ▼
-  g. PAUSE until you pick: a topic, "You choose" .. LangGraph        M1
-     or "Stop"
+  g. PAUSE until you pick: a topic, New passage, .. LangGraph        M1
+     Review or Stop
      First, on every 4th grade: answer ............ SQLite           M3
        "Is this grade right?" (the grading report's sample)
      Meanwhile you may:
@@ -252,8 +259,7 @@ The steps inside each diagram are lettered.
      Schedule when this passage comes back ........ fsrs             M4
      │
      ▼
-  i. Next -> active mix-up? ask a follow-up ....... LangGraph        M5
-             else back to b
+  i. Next -> back to b ............................ LangGraph        M1
      Stop -> pick up later where you left off ..... LangGraph+SQLite M6
 ```
 
@@ -421,15 +427,20 @@ In concept 4, Claude writes both the answers and the grades they should get, so 
 ### M4 (v0.4.0): reviews come back when due
 | # | Concept | Branch | You write | Claude writes |
 |---|---|---|---|---|
-| 1 | Scheduling with FSRS | feat/fsrs-scheduling | The update function: turn the final grade into an FSRS rating and update the passage's card | Card storage (JSON in SQLite), the review log, a card created the first time a passage is studied |
-| 2 | Due reviews first | feat/due-queue | Claude writes it all | "You choose" puts the most overdue first. A review asks the passage's next unused question (refilling the pool when empty). A "reviews due" count on the start screen |
+| 1 | Scheduling with FSRS | feat/fsrs-scheduling | The update function: turn the final grade into an FSRS rating and update the passage's card | Card storage (JSON in SQLite), the review log, a card created the first time a passage is studied, study days, catching up on answers that were never scheduled |
+| 2 | New and Review | feat/due-queue | Claude writes it all | The New passage and Review buttons in place of "You choose", with how many are left and how many are waiting, on the page and in the terminal (How the tutor behaves › What the two buttons pick). A review asks the passage's next unused question (refilling the pool when empty). A test that clicks at random and checks that no passage is lost or asked twice in a day |
 
-**When scheduling happens:** when you press Next or Stop, after your chance to correct the grade. So the final grade is yours if you corrected it. An answer to an MC question you flagged is ignored: its stored answer may be the thing that's wrong, and an MC grade can't be corrected. Default FSRS settings (90% target recall), to be revisited after a week of use, except that the learning steps are turned off with `Scheduler(learning_steps=(), relearning_steps=())`. The library's default steps (1 and 10 minutes) would bring a passage back within the same session.
+**When scheduling happens:** when you press Next or Stop, after your chance to correct the grade. So the final grade is yours if you corrected it. An answer to a question you flagged gives FSRS no rating, and neither does a turn with no grade (Decisions › Grades on flagged questions). A passage's card is saved on its first study either way. Default FSRS settings (90% target recall), to be revisited after a week of use, except that the learning steps are turned off with `Scheduler(learning_steps=(), relearning_steps=())`. The library's default steps (1 and 10 minutes) would bring a passage back within the same session. FSRS is given the study day, not the exact time (Decisions › Study days).
+
+**Catching up:** an answer that never reached Next or Stop (a closed tab, a server restart) is scheduled when a session starts on a later study day, with the date you really gave it. Otherwise a passage left like that on its first study would never come back: it's no longer new, and it has no due date. The same step gives a card to every passage studied before M4.
 
 **Done when** (using a fake clock):
 - A correct answer schedules days ahead, and a wrong one schedules it sooner.
-- On a later date, due passages come first.
 - A corrected grade changes the rating used.
+- An answer left in a closed tab is scheduled the next study day, with its real date.
+- On a later date, Review asks the due passages, oldest due date first, and the number on its button is right.
+- After a long break, New passage still gives a new passage straight away. While more than 20 reviews are waiting, every second question under it is a review.
+- No passage is asked twice on the same study day.
 - A review never repeats a question you've already had on that passage.
 
 ### M5 (v0.5.0): weak topics and mistake patterns
@@ -438,11 +449,11 @@ In concept 4, Claude writes both the answers and the grades they should get, so 
 | 1 | Tagging mistakes | feat/mistake-tags | Extend the `Grade` schema and grading prompt: a mistake type (missing key point / wrong fact / mixed up with another idea / too vague), plus the wrong statements quoted from your answer | The mistakes table |
 | 2 | Spotting mix-ups with retrieval | feat/confusion-detect | `find_confused_topic()`: search the passages with a wrong statement and return the closest *other* topic, if it's close enough | Storing the topic pair |
 | 3 | Pattern and weak-topic rules | feat/patterns | The pattern rule: the same mix-up pair, or the same mistake type on one topic, twice in your last 10 answers | The weak-topic rule. A pattern is resolved after a correct follow-up on each topic of the pair |
-| 4 | Routing to follow-ups | feat/follow-ups | The routing function after grading: follow-up or normal next question | The follow-up node (one single-passage question per topic of the pair), and "You choose" adding follow-ups and weak topics |
+| 4 | Routing to follow-ups | feat/follow-ups | The routing function for Review: a due review, a follow-up or a weak topic | The follow-up node (one single-passage question per topic of the pair), and finding the follow-ups and weak topics that are waiting |
 
 **Done when:**
 - A tagging answer that describes classification is recorded as a classification ↔ tagging mix-up.
-- Two such mix-ups make the next question a follow-up.
+- Two such mix-ups add a follow-up to Review.
 - Correct follow-ups resolve the pattern.
 - A topic with answers ✗ ½ ✗ ✓ ✗ counts as weak.
 
