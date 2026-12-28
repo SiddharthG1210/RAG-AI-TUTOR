@@ -10,6 +10,7 @@ next, and its routing functions choose between edges by reading the state.
 The turn, with the keys each node adds:
 
     {"topic": ...}
+       │ catch_up       once per session: schedules answers left over from earlier days (M4)
        │ pick_passage   search() for a typed topic, else next_new_passage()
     + passage_id (None: nothing close enough), write_tries = 0
        │ pick_question  next_unused_question(), writing questions first if the pool is empty
@@ -21,7 +22,9 @@ The turn, with the keys each node adds:
        │ show           packs the grade and the passage, ready to show
     + shown
        │ wait_for_next  PAUSE 2: hands out shown; asks for the next topic, "You choose", or stop
-    + topic, stop       (not stopping: back to pick_passage for the next turn)
+    + topic, stop
+       │ schedule       FSRS picks the day the passage comes back, from your final grade (M4)
+    (not stopping: back to pick_passage for the next turn)
 
 During the pause after a turn you can also ask the book a question (M2
 concept "Answers grounded in several passages"):
@@ -111,6 +114,7 @@ from tutor.llm import UnusableAnswer
 from tutor.mc import grade_pick, load_options, type_for_turn, write_mc_questions
 from tutor.questions import write_questions
 from tutor.retrieval.search import search
+from tutor.scheduling import schedule_answer, schedule_missed_answers
 
 MAX_WRITE_TRIES = 2
 """How many times a passage's questions are written before it's skipped
@@ -121,6 +125,24 @@ MAX_WRITE_TRIES = 2
 # warnings and errors to the console (its "last resort" handler), so a skip
 # shows up in the terminal and in the web server's window alike.
 logger = logging.getLogger(__name__)
+
+
+def catch_up(state: State, runtime: Runtime[Context]) -> dict:
+    """Schedule the answers from earlier study days that never reached Next or Stop.
+
+    M4 concept "Scheduling with FSRS". It's the first step of every session
+    and runs once: later turns start at ``pick_passage``.
+    ``schedule_missed_answers()`` does the work.
+
+    Args:
+        state: Unused; every node takes it.
+        runtime: Gives the database connection and the clock.
+
+    Returns:
+        ``{}``: the schedule lives in the database, not the state.
+    """
+    schedule_missed_answers(runtime.context.conn, runtime.context.clock())
+    return {}
 
 
 def pick_passage(state: State, runtime: Runtime[Context]) -> dict:
@@ -649,3 +671,25 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
         "feedback": feedback or None,
         "book_answer": None,
     }
+
+
+def schedule(state: State, runtime: Runtime[Context]) -> dict:
+    """Decide when the turn's passage comes back, now that its grade is final.
+
+    M4 concept "Scheduling with FSRS". It runs when you press Next or Stop,
+    so after your last chance to correct the grade or flag the question.
+    ``schedule_answer()`` reads both back from the database, and makes sure
+    an answer never counts twice.
+
+    Args:
+        state: Needs ``shown``, and ``result`` after a grade.
+        runtime: Gives the database connection.
+
+    Returns:
+        ``{}``: the schedule lives in the database, not the state.
+    """
+    # A topic the material doesn't cover had no question, so there's nothing
+    # to schedule: result would still be the turn before's.
+    if state["shown"]["kind"] in ("graded", "no_support"):
+        schedule_answer(runtime.context.conn, state["result"].attempt_id)
+    return {}

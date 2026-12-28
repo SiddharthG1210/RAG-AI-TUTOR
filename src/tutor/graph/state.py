@@ -1,7 +1,7 @@
 """What the study loop carries from step to step (``State``), and what every step can reach.
 
-``Context`` is what every step can reach: the database connection and the
-study session's id.
+``Context`` is what every step can reach: the database connection, the study
+session's id and the clock.
 
 A value goes in the state when one node makes it and a later node needs it.
 LangGraph starts the state from the dict given to ``graph.invoke()``, then
@@ -28,7 +28,9 @@ needs a row reads it by its id.
 """
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TypedDict
 
 from tutor.grading import GradedAnswer
@@ -41,8 +43,9 @@ class State(TypedDict):
     which keys it has and the type of each, so LangGraph (and the editor)
     know them.
 
-    The turn: START → pick_passage → pick_question → ask → grade → show → END,
-    with the forks from the M1 concept "Conditional edges" (see build.py).
+    The turn: pick_passage → pick_question → ask → grade → show →
+    wait_for_next → schedule, with the forks from the M1 concept "Conditional
+    edges" (see build.py).
     """
 
     # Each key: who writes it → who reads it later.
@@ -68,12 +71,16 @@ class State(TypedDict):
     # Your answer (ask → grade): the text you typed, or for multiple choice
     # the position of the option you picked, from 0 to 3.
     answer: str | int
-    # What grade_answer() handed back (grade → show). save_feedback replaces
-    # it with a copy carrying your verdict, so it always holds the final grade.
+    # What grade_answer() handed back (grade → show, schedule). save_feedback
+    # replaces it with a copy carrying your verdict, so it always holds the
+    # final grade. It stays here until the next grade, so after a topic the
+    # material doesn't cover it's still the turn before's: a node that reads it
+    # checks shown["kind"] first.
     result: GradedAnswer
     # What the page (or the terminal) shows at the end of a turn: the grade and
     # the passage, or a message instead (show or not_covered → wait_for_next,
-    # which hands it out in its pause note). M1 concept "API and UI": a node
+    # which hands it out in its pause note; schedule reads its "kind" to tell
+    # whether the turn had a question). M1 concept "API and UI": a node
     # can't show anything itself, because in the web server print() only
     # reaches the server's console. Only plain strings, lists and bools go in
     # it, so the checkpointer can save it and Gradio can send it to the browser.
@@ -83,8 +90,8 @@ class State(TypedDict):
     # nothing close at all (pick_passage → not_covered, which says which).
     nothing_new: bool
     # Your reply at the pause after a turn: True to stop the session
-    # (wait_for_next → its routing function). The same reply sets the next
-    # turn's topic.
+    # (wait_for_next → its routing function, and schedule's). The same reply
+    # sets the next turn's topic.
     stop: bool
     # A question for Ask the book, typed at the pause after a turn, or None
     # (wait_for_next → its routing function, ask_book). M2 concept "Answers
@@ -106,12 +113,17 @@ class State(TypedDict):
     feedback: dict | None
 
 
+def utc_now() -> datetime:
+    """Read the real clock, in UTC. A ``Context`` uses it unless it's given another clock."""
+    return datetime.now(UTC)
+
+
 @dataclass(frozen=True)
 class Context:
-    """What every node needs that isn't part of the state: the connection and the session id.
+    """What every node needs that isn't part of the state: the connection, session id and clock.
 
-    No node makes either, and both stay the same for the whole session, so
-    they fail the state's test. The connection also can't be saved: it's a
+    No node makes any of them, and they stay the same for the whole session,
+    so they fail the state's test. The connection also can't be saved: it's a
     live link to ``data/tutor.db``, not a value. LangGraph's "runtime
     context" exists for exactly this. The starter passes it with every call,
     as ``graph.invoke(..., context=Context(conn=conn, session_id=...))``:
@@ -124,10 +136,15 @@ class Context:
         session_id: The study session's id. It's also LangGraph's thread id,
             which names the paused turn to resume, and it's saved with each
             attempt, so a session's answers can be found again.
+        clock: A function that gives the time now, in UTC (M4 concept
+            "Scheduling with FSRS"). It's a function rather than a time,
+            because a terminal session keeps one Context for hours. A test
+            passes its own, so it can jump to the next day.
     """
 
     conn: sqlite3.Connection
     session_id: str
+    clock: Callable[[], datetime] = utc_now
 
 
 # graph.invoke({...}, context=Context(conn=..., session_id=...))  ← you hand LangGraph the Context

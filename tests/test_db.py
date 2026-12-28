@@ -7,10 +7,12 @@ never touch ``data/tutor.db`` and never affect each other.
 
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fsrs import Card, Rating
 
 from tutor.ask import BookAnswer, Citation
 from tutor.db import (
@@ -21,13 +23,16 @@ from tutor.db import (
     find_attempt,
     find_marked_attempt,
     get_attempt,
+    get_card,
     get_flag,
     get_mark,
     get_question,
     list_passages,
     list_questions,
+    list_reviews,
     list_skipped_passages,
     list_topics,
+    list_unlogged_attempts,
     log_llm_call,
     mark_question_used,
     next_new_passage,
@@ -36,10 +41,12 @@ from tutor.db import (
     sampled_grade_pairs,
     save_ask,
     save_attempt,
+    save_card,
     save_chapter,
     save_flag,
     save_mark,
     save_questions,
+    save_review,
     save_skip,
     skipped_passage_ids,
     supported_attempt_number,
@@ -628,3 +635,67 @@ def test_the_report_counts_corrections_flags_and_asked_questions() -> None:
     assert count_asked_questions(conn) == 0
     mark_question_used(conn, question_id)
     assert count_asked_questions(conn) == 1
+
+
+# --- cards and review_log (M4 concept "Scheduling with FSRS") --------------------------
+
+NOW = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+
+
+def test_a_card_is_read_back_and_a_second_save_replaces_it() -> None:
+    """A passage has one card at most, and the due column always matches the card."""
+    conn = connect(":memory:")
+    a_question_id(conn)
+    passage_id = list_passages(conn)[0]["id"]
+    assert get_card(conn, passage_id) is None  # not studied yet
+    save_card(conn, passage_id, Card(card_id=passage_id, due=NOW))
+    save_card(conn, passage_id, Card(card_id=passage_id, due=NOW + timedelta(days=1)))
+    row = get_card(conn, passage_id)
+    assert Card.from_json(row["card"]).due == NOW + timedelta(days=1)
+    assert row["due"] == "2026-12-28T13:00:00+00:00"
+    assert conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0] == 1
+
+
+def test_a_review_is_logged_with_its_rating_date_and_attempt() -> None:
+    """The log keeps the rating by name, the moment in UTC, and the attempt behind it."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn)
+    passage_id = list_passages(conn)[0]["id"]
+    assert list_reviews(conn, passage_id) == []
+    save_review(conn, passage_id, Rating.Hard, NOW, attempt_id)
+    [row] = list_reviews(conn, passage_id)
+    assert (row["rating"], row["reviewed_at"], row["attempt_id"]) == (
+        "Hard",
+        "2026-12-27T13:00:00+00:00",
+        attempt_id,
+    )
+
+
+def test_rating_an_attempt_twice_fails_and_undoes_the_card_too() -> None:
+    """In one ``with conn:`` block, a repeated attempt undoes the card saved beside it."""
+    conn = connect(":memory:")
+    attempt_id = an_attempt(conn)
+    passage_id = list_passages(conn)[0]["id"]
+    with conn:
+        save_card(conn, passage_id, Card(card_id=passage_id, due=NOW))
+        save_review(conn, passage_id, Rating.Good, NOW, attempt_id)
+    with pytest.raises(sqlite3.IntegrityError), conn:
+        save_card(conn, passage_id, Card(card_id=passage_id, due=NOW + timedelta(days=9)))
+        save_review(conn, passage_id, Rating.Good, NOW, attempt_id)
+    assert get_card(conn, passage_id)["due"] == "2026-12-27T13:00:00+00:00"
+    assert len(list_reviews(conn, passage_id)) == 1
+
+
+def test_unlogged_attempts_are_the_ones_without_a_review_oldest_first() -> None:
+    """A logged answer drops out of the list; the rest keep the order they were given in."""
+    conn = connect(":memory:")
+    first = an_attempt(conn)
+    question_id = get_attempt(conn, first)["question_id"]
+    second, third = (
+        save_attempt(conn, question_id, None, text, text, GRADE, True, "v1", "m", "s")
+        for text in ("second answer", "third answer")
+    )
+    passage_id = list_passages(conn)[0]["id"]
+    with conn:
+        save_review(conn, passage_id, Rating.Good, NOW, second)
+    assert [row["id"] for row in list_unlogged_attempts(conn)] == [first, third]

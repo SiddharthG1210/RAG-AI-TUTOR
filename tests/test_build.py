@@ -15,6 +15,7 @@ database is in memory.
 """
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,13 +25,17 @@ from langgraph.types import Command
 
 from tutor.db import (
     connect,
+    get_attempt,
+    get_card,
     get_question,
     list_passages,
+    list_reviews,
     save_attempt,
     save_chapter,
     save_mc_questions,
     save_questions,
     skipped_passage_ids,
+    utc_text,
 )
 from tutor.grading import Grade, GradedAnswer
 from tutor.graph import nodes
@@ -38,12 +43,14 @@ from tutor.graph.build import (
     build_graph,
     route_after_pick_passage,
     route_after_pick_question,
+    route_after_schedule,
     route_after_wait_for_next,
 )
 from tutor.graph.state import Context
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import UnusableAnswer
 from tutor.mc import Option, PoolQuestion
+from tutor.scheduling import answered_on
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="correct")
 SESSION = "session-1"
@@ -186,8 +193,8 @@ def test_route_after_pick_question(
 @pytest.mark.parametrize(
     ("stop", "book_question", "feedback", "expected"),
     [
-        (True, None, None, END),
-        (False, None, None, "pick_passage"),
+        (True, None, None, "schedule"),
+        (False, None, None, "schedule"),
         (False, "What is tagging?", None, "ask_the_book"),
         (False, None, {"grade": "correct"}, "save_feedback"),
     ],
@@ -195,9 +202,15 @@ def test_route_after_pick_question(
 def test_route_after_wait_for_next(
     stop: bool, book_question: str | None, feedback: dict | None, expected: str
 ) -> None:
-    """Stop → the end; a book question → Ask the book; feedback → save it; else the next turn."""
+    """A book question → Ask the book; feedback → save it; Next or Stop → schedule the passage."""
     state = {"stop": stop, "book_question": book_question, "feedback": feedback}
     assert route_after_wait_for_next(state) == expected
+
+
+@pytest.mark.parametrize(("stop", "expected"), [(True, END), (False, "pick_passage")])
+def test_route_after_schedule(stop: bool, expected: str) -> None:
+    """Stop → the end; else the next turn."""
+    assert route_after_schedule({"stop": stop}) == expected
 
 
 def test_every_name_a_route_returns_is_a_node() -> None:
@@ -219,6 +232,8 @@ def test_every_name_a_route_returns_is_a_node() -> None:
         route_after_wait_for_next({"stop": False}),
         route_after_wait_for_next({"stop": False, "book_question": "What is tagging?"}),
         route_after_wait_for_next({"stop": False, "feedback": {"grade": "correct"}}),
+        route_after_schedule({"stop": True}),
+        route_after_schedule({"stop": False}),
     }
     assert returned <= node_names
 
@@ -620,3 +635,74 @@ def test_a_multiple_choice_question_can_be_flagged(monkeypatch: pytest.MonkeyPat
     run(conn, None, [0, flag, STOP], notes, "mc")
     assert notes[2]["shown"]["flag"] == {"reason": "Incorrect", "note": None}
     assert notes[2]["shown"]["options"] == notes[1]["shown"]["options"]
+
+
+# --- Scheduling (M4 concept "Scheduling with FSRS") ----------------------------------------
+
+
+def ratings(conn: sqlite3.Connection, passage_id: int) -> list[str]:
+    """Read the ratings FSRS was given for one passage, oldest first."""
+    return [row["rating"] for row in list_reviews(conn, passage_id)]
+
+
+def test_next_and_stop_both_schedule_the_passage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two turns, the first left with Next and the second with Stop: both passages get a date."""
+    conn = passages(count=2)
+    fake_tools(monkeypatch, {}, [])
+    run(conn, None, ["answer one", YOU_CHOOSE, "answer two", STOP])
+    # The fake grader says "correct" to everything.
+    assert [ratings(conn, row["id"]) for row in list_passages(conn)] == [["Good"], ["Good"]]
+
+
+def test_your_corrected_grade_is_the_one_scheduled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tutor says "correct", you say "incorrect", then Next: FSRS is told Again."""
+    conn = passages(count=2)
+    fake_tools(monkeypatch, {}, [])
+    your_grade = {"stop": False, "topic": None, "grade": "incorrect"}
+    run(conn, None, ["answer one", your_grade, YOU_CHOOSE, "answer two", STOP])
+    first, second = (row["id"] for row in list_passages(conn))
+    assert (ratings(conn, first), ratings(conn, second)) == (["Again"], ["Good"])
+
+
+def test_a_flagged_question_gives_no_rating_but_the_passage_stays_due(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flag, then Stop: no line in the log, and a card that's due from the day you answered."""
+    conn = passages()
+    fake_tools(monkeypatch, {}, [])
+    a_flag = {"stop": False, "topic": None, "flag": {"reason": "ambiguous", "note": None}}
+    final = run(conn, None, ["an answer", a_flag, STOP])
+    assert ratings(conn, final["passage_id"]) == []
+    day = answered_on(get_attempt(conn, final["result"].attempt_id))
+    assert get_card(conn, final["passage_id"])["due"] == utc_text(day)
+
+
+def test_an_answer_left_in_a_closed_tab_is_scheduled_by_the_next_days_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Day 1: answered, then the tab is closed. Day 2: a new session schedules it, dated day 1."""
+    conn = passages(count=2)
+    first = list_passages(conn)[0]["id"]
+    fake_tools(monkeypatch, {}, [])
+    graph = build_graph()
+
+    def start(session_id: str, days_later: int) -> tuple[dict, Context]:
+        """Start a session whose clock runs some days ahead of the real one."""
+        context = Context(
+            conn, session_id, clock=lambda: datetime.now(UTC) + timedelta(days=days_later)
+        )
+        config = {"configurable": {"thread_id": session_id}}
+        graph.invoke({"topic": None}, config, context=context)
+        return config, context
+
+    config, context = start("closed tab", 0)
+    graph.invoke(Command(resume="an answer"), config, context=context)
+    # The grade is on the screen, and Next is never pressed. A second session
+    # on the same day leaves it alone.
+    start("another tab", 0)
+    assert get_card(conn, first) is None
+
+    start("the next day", 1)
+    [review] = list_reviews(conn, first)
+    assert review["rating"] == "Good"
+    assert review["reviewed_at"] == utc_text(answered_on(get_attempt(conn, review["attempt_id"])))

@@ -16,6 +16,7 @@ what to show as ``shown``, so these tests check the dict they return.
 """
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,8 +25,10 @@ from langgraph.runtime import Runtime
 
 from tutor.db import (
     connect,
+    get_card,
     get_question,
     list_passages,
+    list_questions,
     save_attempt,
     save_chapter,
     save_questions,
@@ -34,11 +37,13 @@ from tutor.db import (
 from tutor.grading import Grade, GradedAnswer
 from tutor.graph import nodes
 from tutor.graph.nodes import (
+    catch_up,
     grade,
     not_covered,
     pick_passage,
     pick_question,
     save_feedback,
+    schedule,
     show,
     skip_passage,
 )
@@ -480,3 +485,44 @@ def test_after_the_samples_answer_a_grade_is_grade_is_wrong_and_stays_sampled() 
 
     mark = conn.execute("SELECT agrees, your_verdict, sampled FROM marks").fetchone()
     assert tuple(mark) == (0, "incorrect", 1)
+
+
+# --- Scheduling (M4 concept "Scheduling with FSRS") ----------------------------------------
+
+
+def a_graded_answer(conn: sqlite3.Connection, passage_id: int) -> GradedAnswer:
+    """Save a question on a passage and a graded answer to it, as ``grade`` leaves them.
+
+    Args:
+        conn: The database.
+        passage_id: The passage.
+
+    Returns:
+        The turn's result.
+    """
+    save_questions(conn, passage_id, [a_question("Why?")], "v")
+    question_id = list_questions(conn, passage_id)[-1]["id"]
+    attempt_id = save_attempt(conn, question_id, SESSION, "a", "a", GRADE, True, "v", "m", "s")
+    return GradedAnswer(attempt_id, GRADE, supported=True, reused=False)
+
+
+@pytest.mark.parametrize(
+    ("kind", "has_card"), [("graded", True), ("no_support", True), ("not_covered", False)]
+)
+def test_schedule_only_counts_a_turn_that_had_a_question(kind: str, has_card: bool) -> None:
+    """After a topic the material doesn't cover, ``result`` is the turn before's: hands off."""
+    conn, runtime, ids = setup()
+    result = a_graded_answer(conn, ids[0])
+    assert schedule({"shown": {"kind": kind}, "result": result}, runtime) == {}
+    assert (get_card(conn, ids[0]) is not None) == has_card
+
+
+def test_catch_up_goes_by_the_contexts_clock() -> None:
+    """Today it leaves today's answer alone; with the clock a day ahead, it schedules it."""
+    conn, runtime, ids = setup()
+    a_graded_answer(conn, ids[0])
+    assert catch_up({}, runtime) == {}
+    assert get_card(conn, ids[0]) is None
+    tomorrow = Context(conn, SESSION, clock=lambda: datetime.now(UTC) + timedelta(days=1))
+    catch_up({}, Runtime(context=tomorrow))
+    assert get_card(conn, ids[0]) is not None
