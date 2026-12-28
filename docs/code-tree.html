@@ -115,7 +115,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
 
 <div class="wrap">
   <header>
-    <p class="eyebrow">RAG-AI-TUTOR · the code on test/grading-regression, 27 December 2026 (growing the regression set)</p>
+    <p class="eyebrow">RAG-AI-TUTOR · the code on feat/fsrs-scheduling, 28 December 2026 (scheduling with FSRS)</p>
     <h1>Study Tutor <span class="mark">Code Tree</span></h1>
     <p class="lede">Every file and every function, in plain words. Start with the chains to see which functions call which, then look anything up in the tree.</p>
     <div class="tools">
@@ -144,7 +144,7 @@ footer{margin-top:36px;padding-top:12px;border-top:1px solid var(--rule);font-si
     <p class="nomatch" id="nomatch" hidden>Nothing matches that word.</p>
   </section>
 
-  <footer>Drawn from the code on <code>test/grading-regression</code>, 27 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
+  <footer>Drawn from the code on <code>feat/fsrs-scheduling</code>, 28 December 2026. Function names are exact; the descriptions are plain-word summaries of each docstring.</footer>
 </div>
 
 <script>
@@ -274,6 +274,7 @@ const CHAINS = [
     steps: [
       ["run_session", "a new session id; starts the graph, then at every pause prints what it handed out, reads what you type and resumes it"],
       ["build_graph", "the steps, their order, the forks and a checkpointer → a graph that can pause"],
+      ["catch_up", "once per session: answers from earlier days that never reached Next or Stop get scheduled first (the “Scheduling a passage’s next review” chain)"],
       ["pick_passage", "starts with {topic, answer_type}: typed → search(), leaving out passages asked this session; none → next_new_passage(); adds passage_id (None if there’s none) and turn_type"],
       ["type_for_turn", "called by pick_passage: the session’s answer type + how many you’ve answered → this turn is typed or mc (mixed: every 3rd is mc)"],
       ["route_after_pick_passage", "a passage → pick_question; None → topic_not_covered, which packs why as shown, then wait_for_next"],
@@ -284,9 +285,11 @@ const CHAINS = [
       ["grade", "grade_answer(), or grade_pick() for multiple choice, then mark_question_used(); adds result"],
       ["show", "pack_shown(): the verdict, what’s missing or wrong, the quotes, every option with why it’s wrong (multiple choice), your grade and flag, the grade picker’s choices, whether to ask “Is this grade right?”, and the passage with its pages; adds shown"],
       ["wait_for_next", "PAUSE 2: hands out shown (and book_answer, if you just asked the book), and asks “what next?”; on resume your reply sets topic, stop, book_question and feedback (on a sampled grade, only your answer to “Is this grade right?” is accepted)"],
-      ["route_after_wait_for_next", "stop → END; a question for the book → ask_the_book; your grade or a flag → save_feedback; otherwise → pick_passage, for the next turn with the new topic"],
+      ["route_after_wait_for_next", "a question for the book → ask_the_book; your grade or a flag → save_feedback; Next or Stop → schedule"],
       ["ask_book", "runs the Ask the book chain on book_question → adds book_answer, then back to wait_for_next (PAUSE 2 again)"],
-      ["save_feedback", "your grade → correct_grade() saves it in marks (as sampled, while “Is this grade right?” is pending); a flag → flag_question() saves it in flags; replaces result and shown (repacked by pack_shown()), then back to wait_for_next (PAUSE 2 again)"]
+      ["save_feedback", "your grade → correct_grade() saves it in marks (as sampled, while “Is this grade right?” is pending); a flag → flag_question() saves it in flags; replaces result and shown (repacked by pack_shown()), then back to wait_for_next (PAUSE 2 again)"],
+      ["schedule", "Next or Stop: FSRS picks the day this passage comes back, from your final grade (the “Scheduling a passage’s next review” chain); nothing to do after a topic the material doesn’t cover"],
+      ["route_after_schedule", "stop → END; otherwise → pick_passage, for the next turn with the new topic"]
     ]
   },
   {
@@ -318,6 +321,23 @@ const CHAINS = [
       ["correct_grade", "the tutor’s own verdict → you agree (None); another → your verdict"],
       ["save_mark", "→ the marks table with sampled = 1; it stays 1 if you change your mind later"],
       ["pack_shown", "a sampled mark now → ask_agreement is False; the usual screen, back to PAUSE 2"]
+    ]
+  },
+  {
+    title: "Scheduling a passage’s next review",
+    when: "When you press Next or Stop after a grade, and at the start of a session for answers left behind on an earlier day",
+    steps: [
+      ["schedule", "you pressed Next or Stop: this turn’s attempt → schedule_answer()"],
+      ["schedule_missed_answers", "or a session starts (catch_up): each answer from an earlier study day with no line in the review log → schedule_answer(), oldest first"],
+      ["schedule_answer", "starts with the attempt’s id; stops if this answer already counted, or if its passage was already rated that day or later"],
+      ["answered_on", "the time the answer was saved → its study day, worked out by study_day()"],
+      ["load_result", "the attempt and your mark on it → a GradedAnswer, whose final_verdict is your final grade"],
+      ["schedule_passage", "the passage, the question, that result and the day → runs the steps below"],
+      ["pick_rating", "the final grade, typed or multiple choice, flagged or not → Again, Hard or Good; None if FSRS isn’t told anything"],
+      ["load_card", "the passage’s saved card, or a new one on its first study"],
+      ["update_card", "the card + the rating + the day → the card with its new due date, worked out by FSRS (left out when there’s no rating)"],
+      ["save_card", "→ the cards table, one row per passage"],
+      ["save_review", "→ the review_log table, one line per rating, saved together with the card or not at all"]
     ]
   },
   {
@@ -396,6 +416,12 @@ const TREE = [
         { kind: "fn", sig: "get_mark(conn, attempt_id)", say: "Gives back the mark on one attempt, or nothing." },
         { kind: "fn", sig: "save_flag(conn, question_id, reason, note)", say: "Flags a question with a reason and a note, replacing any earlier flag." },
         { kind: "fn", sig: "get_flag(conn, question_id)", say: "Gives back the flag on one question, or nothing." },
+        { kind: "fn", sig: "utc_text(moment)", say: "Writes a date the one way the cards and review_log tables store it, so that comparing the texts compares the dates." },
+        { kind: "fn", sig: "get_card(conn, passage_id)", say: "Gives back one passage’s saved FSRS card, or nothing if it hasn’t been studied." },
+        { kind: "fn", sig: "save_card(conn, passage_id, card)", say: "Saves a passage’s card, replacing the one it had; the caller saves it together with the review." },
+        { kind: "fn", sig: "save_review(conn, passage_id, rating, reviewed_at, …)", say: "Adds one line to the review log: the rating, the study day and the answer it came from, which can only be logged once." },
+        { kind: "fn", sig: "list_unlogged_attempts(conn)", say: "Gives back every answer without a line in the review log, oldest first." },
+        { kind: "fn", sig: "list_reviews(conn, passage_id)", say: "Gives back one passage’s lines in the review log, oldest first." },
         { kind: "fn", sig: "supported_attempt_number(conn, attempt_id)", say: "Where a supported typed attempt falls among all of them, in the order they were saved: 1st, 2nd, 3rd and on." },
         { kind: "fn", sig: "sampled_grade_pairs(conn)", say: "Gives back every sampled grade as a pair: the tutor’s verdict and yours (the tutor’s again when you agreed)." },
         { kind: "fn", sig: "count_own_corrections(conn)", say: "Counts the grades you corrected yourself, outside the fixed sample." },
@@ -463,6 +489,17 @@ const TREE = [
         { kind: "fn", sig: "agreement(pairs)", say: "The share of sampled grades where your verdict matches the tutor’s; refuses an empty list." },
         { kind: "fn", sig: "grade_table(pairs)", say: "Counts the sampled grades in each cell of a 3×3 table: the tutor’s verdict against yours, zeros included." },
         { kind: "fn", sig: "build_report(conn)", say: "Reads the sampled grades, your own corrections, the flags and the asked questions, and works out the report." }
+      ]},
+      { name: "scheduling.py", what: "Decides when each passage comes back: your final grade becomes an FSRS rating, and FSRS picks the day.", items: [
+        { kind: "fn", sig: "pick_rating(final_verdict, question_type, flagged)", say: "Turns the final grade into the rating FSRS understands (Again, Hard or Good), or none for a flagged question or a turn with no grade." },
+        { kind: "fn", sig: "load_card(conn, passage_id, now)", say: "Gives back a passage’s card: the saved one, or a new one on its first study." },
+        { kind: "fn", sig: "update_card(card, rating, now)", say: "Asks FSRS for the card’s new due date; the only place FSRS runs." },
+        { kind: "fn", sig: "schedule_passage(conn, passage_id, question_id, result, now)", say: "Runs the whole chain for one answer: final grade, rating, card, both rows saved together." },
+        { kind: "fn", sig: "study_day(moment, zone)", say: "Turns a moment into its study day, which starts at 4 am: the one date FSRS gets for that whole day." },
+        { kind: "fn", sig: "answered_on(attempt)", say: "The study day an answer was given on." },
+        { kind: "fn", sig: "load_result(conn, attempt)", say: "Rebuilds a saved answer’s result, with your own grade in it if you gave one." },
+        { kind: "fn", sig: "schedule_answer(conn, attempt_id)", say: "Schedules one saved answer’s passage, unless the answer already counted or the passage was already rated that day." },
+        { kind: "fn", sig: "schedule_missed_answers(conn, now)", say: "Schedules the answers from earlier study days that never reached Next or Stop." }
       ]},
       { name: "ask.py", what: "Ask the book: the search_book tool, running a search the LLM asked for, and the cited answer with every citation checked.", items: [
         { kind: "shape", sig: "SearchBook", say: "The search_book tool’s one argument, query. Its docstring is the tool’s description: the LLM reads it to decide when to search." },
@@ -545,11 +582,13 @@ const TREE = [
   {
     folder: "src/tutor/graph/", note: "the study loop: one turn, step by step",
     files: [
-      { name: "state.py", what: "What a turn carries from step to step, and the database connection every step can reach.", items: [
+      { name: "state.py", what: "What a turn carries from step to step, and what every step can reach: the database connection, the session’s id and the clock.", items: [
         { kind: "shape", sig: "State", say: "The keys a turn carries: your topic, what the session asks (typed, multiple choice or mixed) and what this turn does, the passage’s id, the question’s id, how many times its questions were written, your answer, the grade, what the turn shows, why no passage was found, whether you chose to stop, a question for the book with what its answer shows, and your feedback waiting to be saved." },
-        { kind: "shape", sig: "Context", say: "Holds the open database connection and the session’s id, handed over with every call; every step reads them as runtime.context." }
+        { kind: "fn", sig: "utc_now()", say: "Reads the real clock, in UTC; the clock a Context has unless a test gives it another." },
+        { kind: "shape", sig: "Context", say: "Holds the open database connection, the session’s id and the clock, handed over with every call; every step reads them as runtime.context." }
       ]},
       { name: "nodes.py", what: "The steps of a turn: each reads the state, calls a tool, and returns its new keys.", items: [
+        { kind: "fn", sig: "catch_up(state, runtime)", say: "The first step of every session: schedules the answers from earlier days that never reached Next or Stop." },
         { kind: "fn", sig: "pick_passage(state, runtime)", say: "Picks the passage: the closest one to your typed topic that isn’t skipped or already asked this session, or the next new one; None if there’s none. Also settles whether the turn is typed or multiple choice." },
         { kind: "fn", sig: "pick_question(state, runtime)", say: "Picks the passage’s next unused question of the turn’s type, writing a pool first if it’s empty and counting the try; None if none passed." },
         { kind: "fn", sig: "fall_back_to_typed(state, runtime)", say: "Turns a multiple-choice turn into a typed one when no usable multiple-choice question could be written in 2 tries." },
@@ -561,14 +600,16 @@ const TREE = [
         { kind: "fn", sig: "skip_passage(state, runtime)", say: "Saves a passage whose questions failed twice as skipped, so it’s never picked again, and logs a warning." },
         { kind: "fn", sig: "ask_book(state, runtime)", say: "Runs Ask the book’s agent on the question you typed and packs what the screen shows; a broken LLM reply costs this question, not the session." },
         { kind: "fn", sig: "save_feedback(state, runtime)", say: "Saves your grade on the turn’s attempt (as sampled, when it answers “Is this grade right?”) or a flag on its question, then packs the screen again; refuses a turn with no grade." },
-        { kind: "fn", sig: "wait_for_next(state, runtime)", say: "Pause 2: hands out what the turn shows (and the book’s answer, if you just asked), then takes your reply (the next topic, “You choose”, a question for the book, your grade, a flag, or stop) and puts it in the state. While “Is this grade right?” is pending, it refuses any reply but your answer." }
+        { kind: "fn", sig: "wait_for_next(state, runtime)", say: "Pause 2: hands out what the turn shows (and the book’s answer, if you just asked), then takes your reply (the next topic, “You choose”, a question for the book, your grade, a flag, or stop) and puts it in the state. While “Is this grade right?” is pending, it refuses any reply but your answer." },
+        { kind: "fn", sig: "schedule(state, runtime)", say: "The last step of a turn, after Next or Stop: schedules its passage from your final grade; does nothing if the turn had no question." }
       ]},
       { name: "build.py", what: "The wiring: which steps exist, in what order they run, and where the turn forks.", items: [
         { kind: "fn", sig: "route_after_pick_passage(state)", say: "After a passage is picked: on to pick_question, or to topic_not_covered when there’s none." },
         { kind: "fn", sig: "make_checkpointer()", say: "Makes the in-memory store where a paused graph’s state waits, allowed to rebuild Grade and GradedAnswer." },
         { kind: "fn", sig: "route_after_pick_question(state)", say: "After a question is picked: ask it, write the questions once more, or after 2 failed tries skip the passage (or ask a typed question, if it was multiple choice)." },
-        { kind: "fn", sig: "route_after_wait_for_next(state)", say: "After the pause at the end of a turn: END if you chose to stop, ask_the_book for a question, save_feedback for your grade or a flag, otherwise pick_passage for the next turn." },
-        { kind: "fn", sig: "build_graph()", say: "Adds the eleven steps (pick_passage, pick_question, ask_question, grades, show_results, topic_not_covered, skip_the_passage, fall_back_to_typed, wait_for_next, ask_the_book, save_feedback), joins them with edges and the three forks, and compiles the graph with a checkpointer." }
+        { kind: "fn", sig: "route_after_wait_for_next(state)", say: "After the pause at the end of a turn: ask_the_book for a question, save_feedback for your grade or a flag, and schedule once you press Next or Stop." },
+        { kind: "fn", sig: "route_after_schedule(state)", say: "After the passage is scheduled: END if you chose to stop, otherwise pick_passage for the next turn." },
+        { kind: "fn", sig: "build_graph()", say: "Adds the thirteen steps (catch_up, pick_passage, pick_question, ask_question, grades, show_results, topic_not_covered, skip_the_passage, fall_back_to_typed, wait_for_next, ask_the_book, save_feedback, schedule), joins them with edges and the four forks, and compiles the graph with a checkpointer." }
       ]},
       { name: "agent.py", what: "Ask the book’s agent loop: the LLM picks each next step (search again, or answer), code runs it, stops it at 3 searches, and writes the checked answer.", items: [
         { kind: "shape", sig: "AgentState", say: "The keys one Ask the book chat carries: the chat itself (messages), the ids of the passages shown, how many searches have run, your question, the answer and how it ended." },

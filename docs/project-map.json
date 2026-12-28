@@ -150,7 +150,7 @@
     {"id": "search", "name": "search.py", "f": "retrieval", "ms": 1, "tools": ["bge", "numpy"], "what": "`search(query, k)`: the closest passages, plus the “doesn’t cover this” cut-off."},
     {"id": "keyword", "name": "keyword.py", "f": "retrieval", "ms": 2, "flag": "optional", "tools": ["fts5"], "what": "Keyword search, for hybrid search."},
     {"id": "state", "name": "state.py", "f": "graph", "ms": 1, "tools": ["langgraph"], "what": "What the study loop remembers between steps."},
-    {"id": "nodes", "name": "nodes.py", "f": "graph", "ms": 1, "tools": ["langgraph"], "what": "The steps: pick, ask, pause, grade, show. A pausing node does nothing before `interrupt()`, because it re-runs on resume. No step prints: what to show travels in the pause note."},
+    {"id": "nodes", "name": "nodes.py", "f": "graph", "ms": 1, "tools": ["langgraph"], "what": "The steps: catch up, pick, ask, pause, grade, show, schedule. A pausing node does nothing before `interrupt()`, because it re-runs on resume. No step prints: what to show travels in the pause note."},
     {"id": "build", "name": "build.py", "f": "graph", "ms": 1, "tools": ["langgraph", "sqlite"], "what": "Wires the steps together with edges and routing, plus the checkpointer (in memory, then SQLite from M6)."},
     {"id": "agent", "name": "agent.py", "f": "graph", "ms": 2, "tools": ["langgraph", "groq"], "what": "The Ask the book agent loop: an LLM node and a tool node, at most 3 searches."},
     {"id": "main", "name": "main.py", "f": "api", "ms": 1, "tools": ["fastapi", "gradio", "uvicorn", "langgraph"], "what": "`create_app()`: the FastAPI app with the study page mounted at `/`. It builds the graph once, so every click finds its paused session."},
