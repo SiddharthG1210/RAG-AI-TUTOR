@@ -32,6 +32,7 @@ from tutor.db import (
     list_reviews,
     list_skipped_passages,
     list_topics,
+    list_unlogged_attempts,
     log_llm_call,
     mark_question_used,
     next_new_passage,
@@ -683,3 +684,18 @@ def test_rating_an_attempt_twice_fails_and_undoes_the_card_too() -> None:
         save_review(conn, passage_id, Rating.Good, NOW, attempt_id)
     assert get_card(conn, passage_id)["due"] == "2026-12-27T13:00:00+00:00"
     assert len(list_reviews(conn, passage_id)) == 1
+
+
+def test_unlogged_attempts_are_the_ones_without_a_review_oldest_first() -> None:
+    """A logged answer drops out of the list; the rest keep the order they were given in."""
+    conn = connect(":memory:")
+    first = an_attempt(conn)
+    question_id = get_attempt(conn, first)["question_id"]
+    second, third = (
+        save_attempt(conn, question_id, None, text, text, GRADE, True, "v1", "m", "s")
+        for text in ("second answer", "third answer")
+    )
+    passage_id = list_passages(conn)[0]["id"]
+    with conn:
+        save_review(conn, passage_id, Rating.Good, NOW, second)
+    assert [row["id"] for row in list_unlogged_attempts(conn)] == [first, third]

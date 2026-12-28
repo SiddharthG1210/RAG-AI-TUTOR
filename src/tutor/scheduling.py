@@ -35,18 +35,39 @@ The chain, with the "Classification" example (passage 21, first study, graded
        │ save_card(), save_review()   (tutor.db)
     rows in cards and review_log
 
-``schedule_passage()`` runs the whole chain. The study loop calls it when you
-press Next or Stop, after your last chance to correct the grade or flag the
-question.
+``schedule_passage()`` runs the whole chain, and ``schedule_answer()`` decides
+whether an answer gets that far: each answer counts once, and a passage is
+rated at most once per study day. Two steps of the study loop
+(``tutor.graph.nodes``) start it:
+
+    you press Next or Stop ──► schedule ──► schedule_answer()  this turn's answer
+    a session starts ────────► catch_up ──► schedule_missed_answers()
+                                               └─► schedule_answer()  each answer that
+                                                   never reached Next or Stop
+
+Next and Stop come after your last chance to correct the grade or flag the
+question, so FSRS always gets your final grade.
 """
 
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, tzinfo
 
 from fsrs import Card, Rating, Scheduler
 
-from tutor.db import attempt_question_type, get_card, get_flag, save_card, save_review
-from tutor.grading import GradedAnswer
+from tutor.db import (
+    attempt_question_type,
+    get_attempt,
+    get_card,
+    get_flag,
+    get_mark,
+    get_question,
+    list_reviews,
+    list_unlogged_attempts,
+    save_card,
+    save_review,
+    utc_text,
+)
+from tutor.grading import Grade, GradedAnswer
 
 SCHEDULER = Scheduler(learning_steps=(), relearning_steps=())
 """FSRS with its default settings (90% target recall), except no learning steps.
@@ -57,6 +78,10 @@ is a whole number of days, at least 1. The library also shifts gaps of 3 days
 or more by a small random amount ("fuzzing"), so that passages studied on the
 same day don't all come due together.
 """
+
+STUDY_DAY_START = timedelta(hours=4)
+"""How long after midnight a study day starts: 4 am, so a session that runs past
+midnight stays in one day (PLAN.md › Decisions › Study days)."""
 
 
 def pick_rating(final_verdict: str | None, question_type: str, flagged: bool) -> Rating | None:
@@ -161,8 +186,8 @@ def schedule_passage(
         question_id: The turn's question.
         result: What ``grade_answer()`` handed back, with your own verdict in
             it if you gave one.
-        now: The time now, in UTC. The caller passes it in, so a test can use
-            a fake clock.
+        now: When you answered, in UTC. The study loop passes the study day
+            (``study_day()``), and a test can pass any date.
 
     Returns:
         The passage's card as saved.
@@ -191,3 +216,120 @@ def schedule_passage(
             save_review(conn, passage_id, rating, now, result.attempt_id)
     # 6. Hand the card back, so the caller can read its new due date.
     return card
+
+
+# --- Which answers reach the chain, and on which day --------------------------------------
+
+
+def study_day(moment: datetime, zone: tzinfo | None = None) -> datetime:
+    """Turn a moment into its study day: the one date FSRS gets for that whole day.
+
+    FSRS rounds the time between two reviews down to whole days. Given exact
+    times, a review 22 hours after the last one would count as the same day
+    and earn almost nothing. Given study days, it counts as the next day.
+
+    Args:
+        moment: A moment with a time zone, e.g. 18:40 UTC on 28 December.
+        zone: Your time zone. Left out, it's the computer's own. Tests pass
+            one, so they give the same result on every computer.
+
+    Returns:
+        12:00 UTC on the study day's date. Every moment in one study day
+        gives exactly the same value, so two days can be compared with
+        ``==`` and ``<``.
+    """
+    # astimezone() writes the same moment in another time zone's clock time
+    # (None: this computer's). Taking 4 hours off then moves everything
+    # before 4 am into the day before.
+    day = (moment.astimezone(zone) - STUDY_DAY_START).date()
+    return datetime(day.year, day.month, day.day, 12, tzinfo=UTC)
+
+
+def answered_on(attempt: sqlite3.Row) -> datetime:
+    """Find the study day an answer was given on.
+
+    Args:
+        attempt: A row of the attempts table.
+
+    Returns:
+        The study day, as ``study_day()`` writes it.
+    """
+    # SQLite's CURRENT_TIMESTAMP is in UTC, but its text ("2026-10-22
+    # 12:25:32") doesn't say so. replace() adds the missing time zone.
+    return study_day(datetime.fromisoformat(attempt["created_at"]).replace(tzinfo=UTC))
+
+
+def load_result(conn: sqlite3.Connection, attempt: sqlite3.Row) -> GradedAnswer:
+    """Rebuild a saved answer's ``GradedAnswer``, with your own grade in it if you gave one.
+
+    Args:
+        conn: An open connection.
+        attempt: A row of the attempts table.
+
+    Returns:
+        The ``GradedAnswer``, whose ``final_verdict`` is the grade that counts.
+    """
+    mark = get_mark(conn, attempt["id"])
+    # Scheduling only reads the verdict, so the Grade's lists stay empty. The
+    # verdict has a column of its own, which stays readable even if the saved
+    # JSON's shape changes one day.
+    grade = Grade(quotes=[], missing=[], wrong=[], extras=[], verdict=attempt["verdict"])
+    return GradedAnswer(
+        attempt["id"],
+        grade,
+        supported=bool(attempt["supported"]),
+        reused=False,
+        # A mark without a verdict of yours means you agreed with the tutor's.
+        your_verdict=None if mark is None else mark["your_verdict"],
+    )
+
+
+def schedule_answer(conn: sqlite3.Connection, attempt_id: int) -> Card | None:
+    """Schedule one saved answer's passage, unless the answer mustn't count.
+
+    It reads everything from the database by the attempt's id, so it works the
+    same for the answer on your screen and for one from last week.
+
+    Args:
+        conn: An open connection.
+        attempt_id: The answer's row in the attempts table.
+
+    Returns:
+        The passage's card as saved, or ``None`` if nothing was done, because:
+
+        - this answer already counted, or
+        - its passage was already rated on that study day or later (the same
+          passage open in two tabs: only the first answer counts).
+    """
+    attempt = get_attempt(conn, attempt_id)
+    passage_id = get_question(conn, attempt["question_id"])["passage_id"]
+    # The day you answered, not the day you pressed Next.
+    day = answered_on(attempt)
+    for review in list_reviews(conn, passage_id):
+        if review["attempt_id"] == attempt_id or review["reviewed_at"] >= utc_text(day):
+            return None
+    result = load_result(conn, attempt)
+    return schedule_passage(conn, passage_id, attempt["question_id"], result, day)
+
+
+def schedule_missed_answers(conn: sqlite3.Connection, now: datetime) -> None:
+    """Schedule the answers from earlier study days that never reached Next or Stop.
+
+    A closed tab, a server restart or the free limit can end a session while
+    a grade is still on the screen. If that was the passage's first study, it
+    isn't new any more and has no card, so without this it would never come
+    back. The first run also gives a card to every passage studied before M4.
+
+    Args:
+        conn: An open connection.
+        now: The time now. Today's answers are left alone: their grades may
+            still be open in another tab, where you can correct them.
+    """
+    today = study_day(now)
+    # Oldest first, so each passage's answers reach FSRS in the order you gave
+    # them. An answer FSRS was never told about (a flagged question, no grade)
+    # has no line in the log, so it's looked at again each time. That's
+    # harmless: with no rating, its card is saved again unchanged.
+    for attempt in list_unlogged_attempts(conn):
+        if answered_on(attempt) < today:
+            schedule_answer(conn, attempt["id"])

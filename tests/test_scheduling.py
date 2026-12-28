@@ -1,7 +1,8 @@
 """Tests for ``tutor.scheduling``: final grade → rating → updated card → saved.
 
-The clock is fake: every function takes ``now`` as an argument, so a test
-passes a fixed date and moves it forward by hand instead of waiting for days.
+The clock is fake: the chain takes ``now`` as an argument, so a test passes a
+fixed date and moves it forward by hand instead of waiting for days. A saved
+answer carries its own date, so the tests for those write it into the table.
 The database is in memory, and no LLM is called: the grades are written here.
 
 FSRS shifts gaps of 3 days or more by a small random amount, so those tests
@@ -10,7 +11,7 @@ first gaps (1 or 2 days) are never shifted.
 """
 
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -25,11 +26,21 @@ from tutor.db import (
     save_attempt,
     save_chapter,
     save_flag,
+    save_mark,
     save_questions,
+    utc_text,
 )
 from tutor.grading import Grade, GradedAnswer
 from tutor.ingest.pdf import Paragraph, Topic
-from tutor.scheduling import load_card, pick_rating, schedule_passage, update_card
+from tutor.scheduling import (
+    load_card,
+    pick_rating,
+    schedule_answer,
+    schedule_missed_answers,
+    schedule_passage,
+    study_day,
+    update_card,
+)
 
 NOW = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
 
@@ -204,3 +215,174 @@ def test_schedule_passage_without_a_grade_saves_only_a_new_card() -> None:
     card = schedule_passage(conn, passage_id, question_id, result, NOW)
     assert card.due == NOW
     assert list_reviews(conn, passage_id) == []
+
+
+# --- study days: study_day() --------------------------------------------------------------
+
+INDIA = timezone(timedelta(hours=5, minutes=30))
+"""A fixed time zone, so these tests give the same result on every computer."""
+
+
+def india(text: str) -> datetime:
+    """Read a clock time in India, e.g. ``india("2026-12-28 23:50")``, as the UTC FSRS wants."""
+    return datetime.fromisoformat(text).replace(tzinfo=INDIA).astimezone(UTC)
+
+
+def test_a_session_past_midnight_stays_in_one_study_day() -> None:
+    """11:50 pm, 12:10 am and 3:59 am are one study day; 4 am starts the next one."""
+    evening = study_day(india("2026-12-28 23:50"), INDIA)
+    assert evening == datetime(2026, 12, 28, 12, tzinfo=UTC)
+    assert study_day(india("2026-12-29 00:10"), INDIA) == evening
+    assert study_day(india("2026-12-29 03:59"), INDIA) == evening
+    assert study_day(india("2026-12-29 04:00"), INDIA) == evening + timedelta(days=1)
+
+
+def test_a_review_22_hours_later_counts_as_the_next_day() -> None:
+    """By the clock it's "the same day" to FSRS and earns 1 day; by study days it earns more."""
+    monday, tuesday = india("2026-12-28 20:00"), india("2026-12-29 18:00")
+
+    def gap_after(first: datetime, second: datetime) -> timedelta:
+        """Hard on a new passage, then Good: how long until it's due again."""
+        card = update_card(Card(card_id=1, due=first), Rating.Hard, first)
+        return update_card(card, Rating.Good, second).due - second
+
+    assert gap_after(monday, tuesday) == timedelta(days=1)
+    assert gap_after(study_day(monday, INDIA), study_day(tuesday, INDIA)) > timedelta(days=3)
+
+
+# --- which answers count: schedule_answer() -------------------------------------------------
+
+
+def an_answer(
+    conn: sqlite3.Connection, moment: datetime, verdict: str = "correct", supported: bool = True
+) -> tuple[int, int, int]:
+    """Save one more answer on the same passage, given at ``moment``.
+
+    Args:
+        conn: An in-memory database.
+        moment: When it was given. SQLite fills in the real time by itself, so
+            it's replaced here.
+        verdict: The tutor's verdict on it.
+        supported: Whether the tutor's quotes checked out.
+
+    Returns:
+        ``(passage_id, question_id, attempt_id)``.
+    """
+    passage_id, question_id, result = a_turn(conn, verdict, supported=supported)
+    with conn:
+        conn.execute(
+            "UPDATE attempts SET created_at = ? WHERE id = ?",
+            (moment.strftime("%Y-%m-%d %H:%M:%S"), result.attempt_id),
+        )
+    return passage_id, question_id, result.attempt_id
+
+
+def the_log(conn: sqlite3.Connection, passage_id: int) -> list[tuple[str, str]]:
+    """Read a passage's review log as ``(study day, rating)`` pairs, oldest first."""
+    return [(row["reviewed_at"], row["rating"]) for row in list_reviews(conn, passage_id)]
+
+
+def test_schedule_answer_uses_the_study_day_you_answered_on() -> None:
+    """The date comes from the saved answer, whenever Next is pressed."""
+    conn = connect(":memory:")
+    passage_id, _question_id, attempt_id = an_answer(conn, NOW)
+    card = schedule_answer(conn, attempt_id)
+    assert card.due == study_day(NOW) + timedelta(days=2)
+    assert the_log(conn, passage_id) == [(utc_text(study_day(NOW)), "Good")]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "supported", "your_verdict", "ratings"),
+    [
+        ("correct", True, "incorrect", ["Again"]),  # you corrected the grade
+        ("correct", True, None, ["Good"]),  # you agreed with it
+        ("correct", False, "partly correct", ["Hard"]),  # no support, so you gave the grade
+    ],
+)
+def test_schedule_answer_reads_your_grade_back_from_the_database(
+    verdict: str, supported: bool, your_verdict: str | None, ratings: list[str]
+) -> None:
+    """The mark you left on an answer decides, as it does for ``final_verdict``."""
+    conn = connect(":memory:")
+    passage_id, _question_id, attempt_id = an_answer(conn, NOW, verdict, supported)
+    save_mark(conn, attempt_id, your_verdict)
+    schedule_answer(conn, attempt_id)
+    assert [rating for _day, rating in the_log(conn, passage_id)] == ratings
+
+
+def test_an_answer_counts_only_once() -> None:
+    """Scheduling the same answer again does nothing, even if its study day looks later now."""
+    conn = connect(":memory:")
+    passage_id, _question_id, attempt_id = an_answer(conn, NOW)
+    first = schedule_answer(conn, attempt_id)
+    # As if you had travelled: another time zone can move an answer to the
+    # next study day, which must not make it count again.
+    with conn:
+        conn.execute("UPDATE attempts SET created_at = datetime(created_at, '+1 day')")
+    assert schedule_answer(conn, attempt_id) is None
+    assert get_card(conn, passage_id)["due"] == utc_text(first.due)
+    assert len(the_log(conn, passage_id)) == 1
+
+
+def test_only_the_first_answer_of_a_study_day_counts() -> None:
+    """The same passage answered in two tabs: the second answer changes nothing."""
+    conn = connect(":memory:")
+    passage_id, _question_id, first = an_answer(conn, NOW, "incorrect")
+    _passage_id, _question_id, second = an_answer(conn, NOW + timedelta(minutes=5), "correct")
+    card = schedule_answer(conn, first)
+    assert schedule_answer(conn, second) is None
+    assert get_card(conn, passage_id)["due"] == utc_text(card.due)
+    assert [rating for _day, rating in the_log(conn, passage_id)] == ["Again"]
+
+
+# --- answers left behind: schedule_missed_answers() -------------------------------------------
+
+
+def test_an_answer_left_behind_is_scheduled_on_a_later_day_with_its_real_date() -> None:
+    """The same day it's left alone (it may still be open in a tab); the next day it counts."""
+    conn = connect(":memory:")
+    passage_id, _question_id, _attempt_id = an_answer(conn, NOW, "incorrect")
+    schedule_missed_answers(conn, NOW + timedelta(hours=1))
+    assert get_card(conn, passage_id) is None
+    schedule_missed_answers(conn, NOW + timedelta(days=1))
+    assert the_log(conn, passage_id) == [(utc_text(study_day(NOW)), "Again")]
+    # Due the day after the answer, so it's already waiting when it's caught up.
+    assert get_card(conn, passage_id)["due"] == utc_text(study_day(NOW) + timedelta(days=1))
+
+
+def test_answers_left_behind_reach_fsrs_in_the_order_you_gave_them() -> None:
+    """Two answers on one passage, days apart: both count, the older one first."""
+    conn = connect(":memory:")
+    passage_id, _question_id, _attempt_id = an_answer(conn, NOW, "incorrect")
+    later = NOW + timedelta(days=3)
+    an_answer(conn, later, "correct")
+    schedule_missed_answers(conn, NOW + timedelta(days=10))
+    assert the_log(conn, passage_id) == [
+        (utc_text(study_day(NOW)), "Again"),
+        (utc_text(study_day(later)), "Good"),
+    ]
+
+
+def test_an_answer_older_than_the_last_review_is_left_alone() -> None:
+    """FSRS can't be told about the past once a later review counted."""
+    conn = connect(":memory:")
+    passage_id, _question_id, _left_behind = an_answer(conn, NOW, "incorrect")
+    later = NOW + timedelta(days=1)
+    _passage_id, _question_id, reviewed = an_answer(conn, later, "correct")
+    card = schedule_answer(conn, reviewed)
+    schedule_missed_answers(conn, NOW + timedelta(days=5))
+    assert the_log(conn, passage_id) == [(utc_text(study_day(later)), "Good")]
+    assert get_card(conn, passage_id)["due"] == utc_text(card.due)
+
+
+def test_a_flagged_first_study_isnt_lost_and_catching_up_twice_changes_nothing() -> None:
+    """It gets a card that's already due, with no line in the log, however often it's looked at."""
+    conn = connect(":memory:")
+    passage_id, question_id, _attempt_id = an_answer(conn, NOW, "incorrect")
+    save_flag(conn, question_id, "ambiguous", None)
+    schedule_missed_answers(conn, NOW + timedelta(days=1))
+    first = tuple(get_card(conn, passage_id))
+    schedule_missed_answers(conn, NOW + timedelta(days=2))
+    assert tuple(get_card(conn, passage_id)) == first
+    assert get_card(conn, passage_id)["due"] == utc_text(study_day(NOW))
+    assert the_log(conn, passage_id) == []

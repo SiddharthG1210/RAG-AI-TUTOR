@@ -2,7 +2,8 @@
 
 M1 concepts "The study loop: state, nodes, edges", "Conditional edges" and
 "Pausing for your answer"; M2 "Answers grounded in several passages"; M3
-"Capturing your feedback" and "Multiple-choice questions".
+"Capturing your feedback" and "Multiple-choice questions"; M4 "Scheduling with
+FSRS".
 ``StateGraph`` is LangGraph's builder. You tell it the state's shape
 (``State``) and the context's shape (``Context``), add each node under a
 name, and draw edges between the names. ``START`` and ``END`` are LangGraph's
@@ -15,7 +16,9 @@ finishes: the function reads the state and returns the name of the node to
 run next. Routing is plain Python, so it costs no tokens (PLAN.md › Design
 rules: code is in charge).
 
-    START → pick_passage ─┬─ found one ──────────► pick_question
+    START → catch_up → pick_passage (M4)
+
+            pick_passage ─┬─ found one ──────────► pick_question
                           └─ nothing ────────────► topic_not_covered → wait_for_next
 
             pick_question ─┬─ got one ──► ask_question → grades → show_results → wait_for_next
@@ -23,10 +26,12 @@ rules: code is in charge).
                            ├─ none, 2nd try, MC ─► fall_back_to_typed → pick_question (M3)
                            └─ none, 2nd try ─────► skip_the_passage → pick_passage
 
-            wait_for_next ─┬─ go on ─────────────► pick_passage (the next turn)
+            wait_for_next ─┬─ go on, or stop ────► schedule (M4)
                            ├─ a question ────────► ask_the_book → wait_for_next (M2)
-                           ├─ feedback ──────────► save_feedback → wait_for_next (M3)
-                           └─ stop ──────────────► END
+                           └─ feedback ──────────► save_feedback → wait_for_next (M3)
+
+            schedule ─┬─ go on ──────────────────► pick_passage (the next turn)
+                      └─ stop ───────────────────► END
 
 ``ask_question`` and ``wait_for_next`` pause the graph with ``interrupt()``. A
 paused graph's state is kept by the checkpointer, under the session's thread
@@ -42,12 +47,14 @@ from tutor.graph.nodes import (
     MAX_WRITE_TRIES,
     ask,
     ask_book,
+    catch_up,
     fall_back_to_typed,
     grade,
     not_covered,
     pick_passage,
     pick_question,
     save_feedback,
+    schedule,
     show,
     skip_passage,
     wait_for_next,
@@ -128,7 +135,7 @@ def route_after_pick_question(state: State) -> str:
 
 
 def route_after_wait_for_next(state: State) -> str:
-    """Choose what follows the pause after a turn: Ask the book, feedback, the next turn, or END.
+    """Choose what follows the pause after a turn: Ask the book, feedback, or scheduling.
 
     Args:
         state: The state just after ``wait_for_next``; reads ``stop``,
@@ -136,12 +143,13 @@ def route_after_wait_for_next(state: State) -> str:
 
     Returns:
         ``"ask_the_book"`` for a question, ``"save_feedback"`` for your grade
-        or a flag, ``"pick_passage"`` for the next turn, or ``END``
-        (LangGraph's name for the end, the string ``"__end__"``) to stop.
+        or a flag, or ``"schedule"`` once you're done with this turn, whether
+        you go on or stop.
     """
-    # 1. You chose to stop (stop is True) → END.
+    # 1. You chose to stop (stop is True) → the node that schedules this
+    #    turn's passage; route_after_schedule() then ends the session.
     if state["stop"]:
-        choice = END
+        choice = "schedule"
     # 2. You typed a question for the book → the node that answers it; then
     #    the same pause comes round again.
     elif state.get("book_question"):
@@ -150,10 +158,27 @@ def route_after_wait_for_next(state: State) -> str:
     #    it; then the same pause comes round again (M3).
     elif state.get("feedback"):
         choice = "save_feedback"
-    # 4. Otherwise → the node that picks the next turn's passage.
+    # 4. Otherwise you're moving on → the same node, which leads to the next
+    #    turn.
     else:
-        choice = "pick_passage"
+        choice = "schedule"
     return choice
+
+
+def route_after_schedule(state: State) -> str:
+    """Choose what follows ``schedule``: the next turn, or the end of the session.
+
+    M4 concept "Scheduling with FSRS". Both ways out of a turn pass through
+    ``schedule`` first, so a passage is scheduled whichever button you press.
+
+    Args:
+        state: The state just after ``schedule``; reads ``stop``.
+
+    Returns:
+        ``"pick_passage"`` for the next turn, or ``END`` (LangGraph's name for
+        the end, the string ``"__end__"``) to stop.
+    """
+    return END if state["stop"] else "pick_passage"
 
 
 def build_graph() -> CompiledStateGraph:
@@ -167,6 +192,7 @@ def build_graph() -> CompiledStateGraph:
         ``graph.invoke(Command(resume=...), config, context=...)``.
     """
     builder = StateGraph(State, context_schema=Context)
+    builder.add_node("catch_up", catch_up)
     builder.add_node("pick_passage", pick_passage)
     builder.add_node("pick_question", pick_question)
     builder.add_node("ask_question", ask)
@@ -178,7 +204,9 @@ def build_graph() -> CompiledStateGraph:
     builder.add_node("wait_for_next", wait_for_next)
     builder.add_node("ask_the_book", ask_book)
     builder.add_node("save_feedback", save_feedback)
-    builder.add_edge(START, "pick_passage")
+    builder.add_node("schedule", schedule)
+    builder.add_edge(START, "catch_up")
+    builder.add_edge("catch_up", "pick_passage")
     builder.add_conditional_edges("pick_passage", route_after_pick_passage)
     builder.add_conditional_edges("pick_question", route_after_pick_question)
     builder.add_edge("topic_not_covered", "wait_for_next")
@@ -190,5 +218,6 @@ def build_graph() -> CompiledStateGraph:
     builder.add_conditional_edges("wait_for_next", route_after_wait_for_next)
     builder.add_edge("ask_the_book", "wait_for_next")
     builder.add_edge("save_feedback", "wait_for_next")
+    builder.add_conditional_edges("schedule", route_after_schedule)
 
     return builder.compile(checkpointer=make_checkpointer())

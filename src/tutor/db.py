@@ -220,7 +220,9 @@ CREATE TABLE IF NOT EXISTS review_log (
     id          INTEGER PRIMARY KEY,
     passage_id  INTEGER NOT NULL REFERENCES passages(id),
     rating      TEXT    NOT NULL,  -- what FSRS was told: 'Again', 'Hard' or 'Good'
-    reviewed_at TEXT    NOT NULL,  -- when, in UTC, in the same form as cards.due
+    -- The study day FSRS was given, in the same form as cards.due (12:00 UTC on
+    -- its date). The exact time you answered is the attempt's created_at.
+    reviewed_at TEXT    NOT NULL,
     -- The attempt the rating came from. UNIQUE: an attempt is rated at most
     -- once, so counting one answer twice by mistake fails instead of quietly
     -- moving the due date.
@@ -1184,6 +1186,31 @@ def save_review(
         "INSERT INTO review_log (passage_id, rating, reviewed_at, attempt_id) VALUES (?, ?, ?, ?)",
         (passage_id, rating.name, utc_text(reviewed_at), attempt_id),
     )
+
+
+def list_unlogged_attempts(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """List every answer without a line in the review log, oldest first.
+
+    ``schedule_missed_answers()`` looks through them for answers that never
+    reached Next or Stop. The others are here for a reason: today's may still
+    be open in a tab, a flagged question or a missing grade gives no rating,
+    and a second answer on the same day doesn't count.
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        Rows of the attempts table; an empty list if every answer is logged.
+    """
+    # Ids grow with every new row, so ordering by id gives the order you
+    # answered in, even for two answers in the same second.
+    return conn.execute(
+        "SELECT * FROM attempts "
+        "WHERE NOT EXISTS ("
+        "    SELECT 1 FROM review_log WHERE review_log.attempt_id = attempts.id"
+        ") "
+        "ORDER BY id"
+    ).fetchall()
 
 
 def list_reviews(conn: sqlite3.Connection, passage_id: int) -> list[sqlite3.Row]:
