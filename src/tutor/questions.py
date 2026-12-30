@@ -49,7 +49,7 @@ from pydantic import BaseModel, Field
 from tutor.config import get_settings
 from tutor.db import list_questions, save_questions
 from tutor.llm import complete_structured, load_prompt
-from tutor.quotes import quote_in_passage
+from tutor.quotes import normalize, quote_in_passage
 
 QUESTION_REASONING = "low"
 """How hard gpt-oss thinks before writing. Its thinking tokens count toward
@@ -162,6 +162,25 @@ def mentions_the_source(question: str) -> bool:
     return MENTIONS_SOURCE.search(question) is not None
 
 
+def is_repeat(question: str, earlier: list[sqlite3.Row]) -> bool:
+    """Whether a new question is word for word one the passage already has.
+
+    A review must ask something you haven't been asked (PLAN.md › M4 › Done
+    when). The prompt tells the LLM not to repeat the earlier questions, and
+    this checks the part code can: the same words. A reworded question gets
+    through, because comparing meaning would also drop good questions about
+    the same idea (PLAN.md › Three kinds of matching).
+
+    Args:
+        question: The new question's text.
+        earlier: The passage's questions so far, from ``list_questions()``.
+
+    Returns:
+        True if one of them has the same text, once both are normalized.
+    """
+    return normalize(question) in {normalize(row["text"]) for row in earlier}
+
+
 def write_questions(conn: sqlite3.Connection, passage: sqlite3.Row) -> list[Question]:
     """Write questions for one passage, keep the ones that pass the checks, and save them.
 
@@ -171,8 +190,8 @@ def write_questions(conn: sqlite3.Connection, passage: sqlite3.Row) -> list[Ques
             ``id``, ``number``, ``title`` and ``text``.
 
     Returns:
-        The questions that passed the wording check and the quote check (0
-        to 3), with any "according to the passage" cut, already saved in the
+        The questions that passed the wording check and the quote check, and
+        aren't repeats (0 to 3), with any "according to the passage" cut, already saved in the
         passage's pool.
     """
     # 1. Build the messages.
@@ -221,11 +240,14 @@ def write_questions(conn: sqlite3.Connection, passage: sqlite3.Row) -> list[Ques
     #       that no longer mention it. A question built around the passage
     #       ("What does the passage say about…") can't be cut, so it's
     #       dropped. Key points aren't checked; the prompt keeps them inside
-    #       the passage.
+    #       the passage. On a refill, a question the passage already has is
+    #       dropped too, so a review never asks it again.
     kept = [
         q
         for q in cut
-        if quote_in_passage(q.quote, passage["text"]) and not mentions_the_source(q.question)
+        if quote_in_passage(q.quote, passage["text"])
+        and not mentions_the_source(q.question)
+        and not is_repeat(q.question, earlier)
     ]
 
     # 4. Save the kept ones in the passage's pool, with the prompt's version,

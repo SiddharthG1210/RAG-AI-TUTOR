@@ -181,6 +181,21 @@ def test_a_refill_lists_the_earlier_questions(
     )
 
 
+def test_a_refill_drops_a_question_the_passage_already_has(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same words again (capitals and spaces aside) are dropped; a new question is kept."""
+    passage = list_passages(conn)[0]
+    use(monkeypatch, QuestionSet(questions=[REAL, MADE_UP, MADE_UP]))
+    write_questions(conn, passage)
+    shouted = REAL.model_copy(update={"question": "WHY  use probabilities?"})
+    use(monkeypatch, QuestionSet(questions=[REAL, shouted, ALSO_REAL]))
+
+    assert write_questions(conn, passage) == [ALSO_REAL]
+    texts = [row["text"] for row in list_questions(conn, passage["id"])]
+    assert texts == [REAL.question, ALSO_REAL.question]
+
+
 # pytest.mark.parametrize runs the test once per (before, after) pair, and
 # reports each pair as its own test. Most pairs are real questions the LLM
 # wrote for chapter 1.
