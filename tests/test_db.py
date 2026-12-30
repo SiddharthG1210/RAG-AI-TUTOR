@@ -27,6 +27,9 @@ from tutor.db import (
     get_flag,
     get_mark,
     get_question,
+    list_answer_times,
+    list_due_dates,
+    list_new_passages,
     list_passages,
     list_questions,
     list_reviews,
@@ -35,9 +38,7 @@ from tutor.db import (
     list_unlogged_attempts,
     log_llm_call,
     mark_question_used,
-    next_new_passage,
     next_unused_question,
-    passages_asked_in_session,
     sampled_grade_pairs,
     save_ask,
     save_attempt,
@@ -206,26 +207,24 @@ def mark_asked(conn: sqlite3.Connection, passage_id: int) -> None:
         mark_question_used(conn, row["id"])
 
 
-def test_the_next_new_passage_skips_passages_already_asked() -> None:
-    """Passage 1 was asked, so passage 2 comes next; written-but-unasked questions don't count."""
+def test_new_passages_are_the_ones_never_asked_in_book_order() -> None:
+    """Passage 2 was asked, so 1 and 3 are new; written-but-unasked questions don't count."""
     conn = connect(":memory:")
-    first, second, _ = three_passages(conn)
-    # Before anything is asked, the first passage in book order is new.
-    assert next_new_passage(conn)["id"] == first
-    mark_asked(conn, first)
-    row = next_new_passage(conn)
-    assert row["id"] == second
-    # It carries its topic's number and title, like list_passages() rows.
-    assert (row["number"], row["title"]) == ("1.3.1.2", "Classification")
+    first, second, third = three_passages(conn)
+    assert [row["id"] for row in list_new_passages(conn)] == [first, second, third]
+    mark_asked(conn, second)
+    rows = list_new_passages(conn)
+    assert [row["id"] for row in rows] == [first, third]
+    # Each carries its topic's number and title, like list_passages() rows.
+    assert (rows[0]["number"], rows[0]["title"]) == ("1.3.1.2", "Classification")
 
 
-def test_no_new_passage_left_fails_loudly() -> None:
-    """When every passage has been asked about, it raises instead of returning None."""
+def test_no_new_passage_left_gives_an_empty_list() -> None:
+    """When every passage has been asked about, nothing is new: the button then shows 0."""
     conn = connect(":memory:")
     for passage_id in three_passages(conn):
         mark_asked(conn, passage_id)
-    with pytest.raises(ValueError, match="no new passage"):
-        next_new_passage(conn)
+    assert list_new_passages(conn) == []
 
 
 def test_a_skipped_passage_is_never_new_again() -> None:
@@ -233,7 +232,7 @@ def test_a_skipped_passage_is_never_new_again() -> None:
     conn = connect(":memory:")
     first, second, _ = three_passages(conn)
     save_skip(conn, first, "no question passed")
-    assert next_new_passage(conn)["id"] == second
+    assert list_new_passages(conn)[0]["id"] == second
     assert skipped_passage_ids(conn) == {first}
     row = conn.execute("SELECT reason FROM skipped_passages").fetchone()
     assert row["reason"] == "no question passed"
@@ -392,16 +391,19 @@ def test_any_difference_means_no_match(
     assert find_attempt(conn, question_id, tidied, version, model, settings) is None
 
 
-def test_passages_asked_in_a_session_are_found_by_its_id() -> None:
-    """An attempt saved with a session id marks its question's passage as asked in that session."""
+def test_answer_times_are_each_passages_first_and_last_answer() -> None:
+    """Two answers on one passage, in two sessions: one row, with the earlier and the later time."""
     conn = connect(":memory:")
     question_id = a_question_id(conn)
-    passage_id = list_passages(conn)[0]["id"]
-    assert passages_asked_in_session(conn, "s1") == set()
-    save_attempt(conn, question_id, "s1", "a", "a", GRADE, True, "v", "m", "s")
-    assert passages_asked_in_session(conn, "s1") == {passage_id}
-    # Another session, or no session, doesn't count.
-    assert passages_asked_in_session(conn, "s2") == set()
+    assert list_answer_times(conn) == []
+    times = ["2026-12-28 09:00:00", "2026-12-30 14:43:57"]
+    for session_id, time in zip(["s1", "s2"], times, strict=True):
+        attempt_id = save_attempt(
+            conn, question_id, session_id, "a", "a", GRADE, True, "v", "m", "s"
+        )
+        conn.execute("UPDATE attempts SET created_at = ? WHERE id = ?", (time, attempt_id))
+    [row] = list_answer_times(conn)
+    assert tuple(row) == (list_passages(conn)[0]["id"], *times)
 
 
 def test_an_unsupported_attempt_is_never_found() -> None:
@@ -684,6 +686,20 @@ def test_rating_an_attempt_twice_fails_and_undoes_the_card_too() -> None:
         save_review(conn, passage_id, Rating.Good, NOW, attempt_id)
     assert get_card(conn, passage_id)["due"] == "2026-12-27T13:00:00+00:00"
     assert len(list_reviews(conn, passage_id)) == 1
+
+
+def test_due_dates_come_oldest_first_then_in_book_order_without_skipped_passages() -> None:
+    """Passages 1 and 3 share a day, so book order decides; the skipped 2 is left out."""
+    conn = connect(":memory:")
+    first, second, third = three_passages(conn)
+    for passage_id, days in ((third, 1), (first, 1), (second, 0)):
+        save_card(conn, passage_id, Card(card_id=passage_id, due=NOW + timedelta(days=days)))
+    assert [row["passage_id"] for row in list_due_dates(conn)] == [second, first, third]
+    save_skip(conn, second, "no question passed")
+    assert [tuple(row) for row in list_due_dates(conn)] == [
+        (first, "2026-12-28T13:00:00+00:00"),
+        (third, "2026-12-28T13:00:00+00:00"),
+    ]
 
 
 def test_unlogged_attempts_are_the_ones_without_a_review_oldest_first() -> None:

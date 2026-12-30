@@ -14,7 +14,9 @@ and ``search`` are swapped for fakes (see ``tests/test_nodes.py``), and the
 database is in memory.
 """
 
+import random
 import sqlite3
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -28,6 +30,7 @@ from tutor.db import (
     get_attempt,
     get_card,
     get_question,
+    list_due_dates,
     list_passages,
     list_reviews,
     save_attempt,
@@ -50,14 +53,17 @@ from tutor.graph.state import Context
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import UnusableAnswer
 from tutor.mc import Option, PoolQuestion
-from tutor.scheduling import answered_on
+from tutor.picking import ALTERNATE_ABOVE, waiting_reviews
+from tutor.scheduling import answered_on, study_day
 
 GRADE = Grade(quotes=["much easier"], missing=[], wrong=[], extras=[], verdict="correct")
 SESSION = "session-1"
 STOP = {"stop": True, "topic": None}
 """The reply to the "next" pause that ends the session."""
-YOU_CHOOSE = {"stop": False, "topic": None}
-"""The reply to the "next" pause that starts another turn with "You choose"."""
+NEW = {"stop": False, "topic": None, "button": "new"}
+"""The reply to the "next" pause that starts another turn with New passage."""
+REVIEW = {"stop": False, "topic": None, "button": "review"}
+"""The reply to the "next" pause that starts another turn with Review."""
 ASK = {"stop": False, "topic": None, "ask": "How is tagging different from classification?"}
 """The reply to the "next" pause that asks the book a question (M2)."""
 BOOK_ANSWER = {"question": ASK["ask"], "kind": "not_covered", "message": "…", "searches": 1}
@@ -133,7 +139,7 @@ def run(
 
     Args:
         conn: The database.
-        topic: The first turn's topic, or None for "You choose".
+        topic: The first turn's topic, or None for the New passage button.
         replies: One reply per pause, in order: an answer (text) for each
             "answer" pause, a ``{"stop": ..., "topic": ...}`` dict for each
             "next" pause.
@@ -150,7 +156,7 @@ def run(
     graph = build_graph()
     config = {"configurable": {"thread_id": SESSION}}
     context = Context(conn=conn, session_id=SESSION)
-    start = {"topic": topic}
+    start = {"topic": topic, "button": "new" if topic is None else None}
     if answer_type is not None:
         start["answer_type"] = answer_type
     result = graph.invoke(start, config, context=context)
@@ -166,7 +172,7 @@ def run(
 
 
 @pytest.mark.parametrize(
-    ("passage_id", "expected"), [(7, "pick_question"), (None, "topic_not_covered")]
+    ("passage_id", "expected"), [(7, "pick_question"), (None, "nothing_to_ask")]
 )
 def test_route_after_pick_passage(passage_id: int | None, expected: str) -> None:
     """A passage → pick its question; none → say why."""
@@ -248,16 +254,17 @@ def test_the_first_pause_hands_out_the_question_and_waits() -> None:
     graph = build_graph()
     config = {"configurable": {"thread_id": SESSION}}
 
-    result = graph.invoke({"topic": None}, config, context=Context(conn, SESSION))
+    result = graph.invoke({"button": "new"}, config, context=Context(conn, SESSION))
 
-    assert result["__interrupt__"][0].value == {"pause": "answer", "question": "Why?"}
+    note = {"pause": "answer", "label": "New passage", "question": "Why?"}
+    assert result["__interrupt__"][0].value == note
     # The checkpointer saved where it stopped: resuming continues in ask_question.
     assert graph.get_state(config).next == ("ask_question",)
     assert conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
 
 
 def test_one_turn_then_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """You choose → questions written → pause for the answer → graded, shown → pause → stop."""
+    """New passage → questions written → pause for the answer → graded, shown → pause → stop."""
     conn = passages()
     passage_id = list_passages(conn)[0]["id"]
     steps: list[str] = []
@@ -267,7 +274,7 @@ def test_one_turn_then_stop(monkeypatch: pytest.MonkeyPatch) -> None:
     final = run(conn, None, ["it is easier", STOP], notes)
 
     assert steps == [f"write {passage_id}", f"grade {passage_id}"]
-    assert notes[0] == {"pause": "answer", "question": "Why?"}
+    assert notes[0] == {"pause": "answer", "label": "New passage", "question": "Why?"}
     # The second pause hands out what show packed: the grade and the passage.
     assert notes[1]["pause"] == "next"
     assert notes[1]["shown"]["kind"] == "graded"
@@ -283,13 +290,13 @@ def test_one_turn_then_stop(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_next_starts_another_turn(monkeypatch: pytest.MonkeyPatch) -> None:
-    """After a turn, Enter ("You choose") studies the next new passage, then s stops."""
+    """After a turn, New passage studies the next one in book order, then Stop stops."""
     conn = passages(count=2)
     first, second = (row["id"] for row in list_passages(conn))
     steps: list[str] = []
     fake_tools(monkeypatch, {}, steps)
 
-    final = run(conn, None, ["answer one", YOU_CHOOSE, "answer two", STOP])
+    final = run(conn, None, ["answer one", NEW, "answer two", STOP])
 
     assert steps == [f"write {first}", f"grade {first}", f"write {second}", f"grade {second}"]
     assert final["passage_id"] == second
@@ -298,7 +305,7 @@ def test_next_starts_another_turn(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_the_same_topic_again_moves_on_to_the_next_best_passage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Typing a topic again in a session skips the passages already asked, then says so."""
+    """Typing a topic again on the same day skips the passages already asked, then says so."""
     conn = passages(count=2)
     rows = list_passages(conn)
     first, second = (row["id"] for row in rows)
@@ -312,8 +319,8 @@ def test_the_same_topic_again_moves_on_to_the_next_best_passage(
     run(conn, "classification", ["a", again, "b", again, STOP], notes)
 
     assert steps == [f"write {first}", f"grade {first}", f"write {second}", f"grade {second}"]
-    assert notes[-1]["shown"]["kind"] == "not_covered"
-    assert "Nothing new on 'classification' this session" in notes[-1]["shown"]["message"]
+    assert notes[-1]["shown"]["kind"] == "nothing_to_ask"
+    assert "Nothing new on 'classification' today" in notes[-1]["shown"]["message"]
 
 
 def test_a_failed_write_is_tried_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,11 +382,13 @@ def test_a_topic_the_material_doesnt_cover_asks_for_another(
     assert notes == [
         {
             "pause": "next",
+            "label": "",
             "shown": {
-                "kind": "not_covered",
+                "kind": "nothing_to_ask",
                 "message": "The material doesn't cover this: 'pizza recipes'.",
             },
             "book_answer": None,
+            "counts": {"new": 1, "reviews": 0},
         }
     ]
     assert final["passage_id"] is None
@@ -436,7 +445,7 @@ def test_the_books_answer_is_not_shown_again_under_the_next_turn(
     fake_tools(monkeypatch, {}, steps)
     fake_ask_the_book(monkeypatch, steps)
 
-    run(conn, None, ["answer one", ASK, YOU_CHOOSE, "answer two", STOP], notes)
+    run(conn, None, ["answer one", ASK, NEW, "answer two", STOP], notes)
 
     next_pauses = [note for note in notes if note["pause"] == "next"]
     assert [note["book_answer"] is not None for note in next_pauses] == [False, True, False]
@@ -498,7 +507,7 @@ def test_the_4th_grade_waits_for_is_this_grade_right(monkeypatch: pytest.MonkeyP
     fake_tools(monkeypatch, {}, [])
     # The fake grader says "correct"; answering "correct" means you agree.
     agree = {"stop": False, "topic": None, "grade": "correct"}
-    turns = ["a", YOU_CHOOSE, "b", YOU_CHOOSE, "c", YOU_CHOOSE, "d"]
+    turns = ["a", NEW, "b", NEW, "c", NEW, "d"]
 
     run(conn, None, [*turns, agree, STOP], notes)
 
@@ -515,7 +524,7 @@ def test_moving_on_without_answering_the_sample_fails_loudly(
     """At the 4th grade's pause, a reply without "grade" (here: stop) is refused."""
     conn = passages(4)
     fake_tools(monkeypatch, {}, [])
-    turns = ["a", YOU_CHOOSE, "b", YOU_CHOOSE, "c", YOU_CHOOSE, "d"]
+    turns = ["a", NEW, "b", NEW, "c", NEW, "d"]
 
     with pytest.raises(ValueError, match="answer 'Is this grade right\\?'"):
         run(conn, None, [*turns, STOP])
@@ -566,6 +575,7 @@ def test_a_multiple_choice_turn_needs_no_grading_call(monkeypatch: pytest.Monkey
     assert steps == [f"write mc {final['passage_id']}"]
     assert notes[0] == {
         "pause": "answer",
+        "label": "New passage",
         "question": "Which?",
         "options": ["A", "B", "C", "D"],
     }
@@ -587,7 +597,7 @@ def test_a_mixed_session_asks_multiple_choice_third(monkeypatch: pytest.MonkeyPa
     steps: list[str] = []
     fake_tools(monkeypatch, {}, steps)
     fake_mc_writer(monkeypatch, steps)
-    replies = ["a", YOU_CHOOSE, "b", YOU_CHOOSE, 1, YOU_CHOOSE, "d"]
+    replies = ["a", NEW, "b", NEW, 1, NEW, "d"]
     # The 4th answer is only the 3rd typed grade, so the sample doesn't ask yet.
     run(conn, None, [*replies, STOP], None, "mixed")
     one, two, three, four = (row["id"] for row in list_passages(conn))
@@ -621,7 +631,7 @@ def test_two_failed_mc_writes_fall_back_to_a_typed_question(
         f"write {passage_id}",
         f"grade {passage_id}",
     ]
-    assert notes[0] == {"pause": "answer", "question": "Why?"}
+    assert notes[0] == {"pause": "answer", "label": "New passage", "question": "Why?"}
     assert skipped_passage_ids(conn) == set()
 
 
@@ -649,7 +659,7 @@ def test_next_and_stop_both_schedule_the_passage(monkeypatch: pytest.MonkeyPatch
     """Two turns, the first left with Next and the second with Stop: both passages get a date."""
     conn = passages(count=2)
     fake_tools(monkeypatch, {}, [])
-    run(conn, None, ["answer one", YOU_CHOOSE, "answer two", STOP])
+    run(conn, None, ["answer one", NEW, "answer two", STOP])
     # The fake grader says "correct" to everything.
     assert [ratings(conn, row["id"]) for row in list_passages(conn)] == [["Good"], ["Good"]]
 
@@ -659,7 +669,7 @@ def test_your_corrected_grade_is_the_one_scheduled(monkeypatch: pytest.MonkeyPat
     conn = passages(count=2)
     fake_tools(monkeypatch, {}, [])
     your_grade = {"stop": False, "topic": None, "grade": "incorrect"}
-    run(conn, None, ["answer one", your_grade, YOU_CHOOSE, "answer two", STOP])
+    run(conn, None, ["answer one", your_grade, NEW, "answer two", STOP])
     first, second = (row["id"] for row in list_passages(conn))
     assert (ratings(conn, first), ratings(conn, second)) == (["Again"], ["Good"])
 
@@ -692,7 +702,7 @@ def test_an_answer_left_in_a_closed_tab_is_scheduled_by_the_next_days_session(
             conn, session_id, clock=lambda: datetime.now(UTC) + timedelta(days=days_later)
         )
         config = {"configurable": {"thread_id": session_id}}
-        graph.invoke({"topic": None}, config, context=context)
+        graph.invoke({"button": "new"}, config, context=context)
         return config, context
 
     config, context = start("closed tab", 0)
@@ -706,3 +716,315 @@ def test_an_answer_left_in_a_closed_tab_is_scheduled_by_the_next_days_session(
     [review] = list_reviews(conn, first)
     assert review["rating"] == "Good"
     assert review["reviewed_at"] == utc_text(answered_on(get_attempt(conn, review["attempt_id"])))
+
+
+# --- New and Review (M4 concept "New and Review") -------------------------------------------
+
+
+RANDOM_RUNS = 2
+"""How many runs of random clicks the last test makes: 45 sessions each. Every
+click takes LangGraph about 10 ms, so more runs would slow the suite down."""
+
+
+class FakeDays:
+    """A clock a test can move, and the fake LLM tools that go by it.
+
+    The nodes read the time from the ``Context``'s clock, but SQLite stamps
+    each attempt with the real time. So the fake grader writes the fake time
+    into the attempt, and every part of the loop sees the same day.
+
+    Attributes:
+        now: The fake time.
+        verdicts: What the fake grader says, one per answer; "correct" once
+            the list is empty.
+        asked: One ``(study day, passage id, question id)`` per graded answer.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection) -> None:
+        """Swap the writer and the grader for fakes, and start the clock.
+
+        Args:
+            monkeypatch: pytest's fixture.
+            conn: The database.
+        """
+        self.conn = conn
+        self.now = datetime(2027, 1, 4, 12, tzinfo=UTC)
+        self.verdicts: list[str] = []
+        self.asked: list[tuple[datetime, int, int]] = []
+        monkeypatch.setattr(nodes, "write_questions", self.write)
+        monkeypatch.setattr(nodes, "grade_answer", self.grade)
+
+    def write(self, conn: sqlite3.Connection, passage: sqlite3.Row) -> list[Any]:
+        """Write a pool of 2 questions."""
+        questions = [
+            SimpleNamespace(question=text, key_points=[], quote="much easier")
+            for text in ("Why?", "How?")
+        ]
+        save_questions(conn, passage["id"], questions, "v")
+        return questions
+
+    def grade(
+        self, conn: sqlite3.Connection, question: sqlite3.Row, answer: str, session_id: str | None
+    ) -> GradedAnswer:
+        """Grade an answer, saving the attempt at the fake time."""
+        verdict = self.verdicts.pop(0) if self.verdicts else "correct"
+        # None stands for a grade whose quotes failed: "no support".
+        grade = GRADE.model_copy(update={"verdict": verdict or "correct"})
+        attempt_id = save_attempt(
+            conn, question["id"], session_id, answer, answer, grade, bool(verdict), "v", "m", "s"
+        )
+        conn.execute(
+            "UPDATE attempts SET created_at = ? WHERE id = ?",
+            (f"{self.now:%Y-%m-%d %H:%M:%S}", attempt_id),
+        )
+        conn.commit()
+        self.asked.append((study_day(self.now), question["passage_id"], question["id"]))
+        return GradedAnswer(attempt_id, grade, supported=bool(verdict), reused=False)
+
+    def session(self, name: str) -> "FakeSession":
+        """Make a session of the given name (its thread id) that runs on this clock."""
+        return FakeSession(Context(self.conn, name, clock=lambda: self.now))
+
+
+class FakeSession:
+    """One study session, driven one reply at a time, as the page does it."""
+
+    def __init__(self, context: Context) -> None:
+        """Build the session's graph.
+
+        Args:
+            context: Holds the database, the session's id and the fake clock.
+        """
+        self.graph = build_graph()
+        self.context = context
+        self.config = {"configurable": {"thread_id": context.session_id}}
+
+    def send(self, graph_input: Any) -> dict | None:
+        """Start (a dict) or resume (a Command) the graph, and return the next pause's note."""
+        result = self.graph.invoke(graph_input, self.config, context=self.context)
+        return result["__interrupt__"][0].value if "__interrupt__" in result else None
+
+    def reply(self, reply: Any) -> dict | None:
+        """Answer the pause it's at."""
+        return self.send(Command(resume=reply))
+
+
+def test_review_asks_the_due_passages_oldest_first_with_the_right_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three passages studied on one day come back as they fall due, each with a new question."""
+    conn = passages(count=4)
+    one, two, three, _four = (row["id"] for row in list_passages(conn))
+    days = FakeDays(monkeypatch, conn)
+    # Leave the grading report's sample out: it would interrupt the 4th grade.
+    monkeypatch.setattr(nodes, "is_sampled", lambda *_: False)
+    # FSRS brings "correct" back after 2 days and "incorrect" after 1.
+    days.verdicts = ["correct", "incorrect", "correct"]
+    first_day = days.session("day 1")
+    first_day.send({"button": "new"})
+    for reply in ("a", NEW, "b", NEW, "c"):
+        note = first_day.reply(reply)
+    # All three were asked today, so none is waiting.
+    assert note["counts"] == {"new": 1, "reviews": 0}
+    first_day.reply(STOP)
+
+    days.now += timedelta(days=5)
+    later = days.session("day 6")
+    note = later.send({"button": "review"})
+    assert (note["label"], note["question"]) == ("Review", "How?")
+    waiting = []
+    for reply in ("a", REVIEW, "b", REVIEW, "c"):
+        note = later.reply(reply)
+        if note["pause"] == "next":
+            waiting.append(note["counts"]["reviews"])
+
+    assert [passage for _day, passage, _question in days.asked[3:]] == [two, one, three]
+    assert waiting == [2, 1, 0]
+    # Six answers, six different questions.
+    assert len({question for _day, _passage, question in days.asked}) == 6
+    # Nothing left: it says when the next one is due, and the session goes on.
+    note = later.reply(REVIEW)
+    assert note["shown"]["kind"] == "nothing_to_ask"
+    assert note["shown"]["message"].startswith("No reviews are waiting. The next one is due on ")
+
+
+def test_a_skipped_review_moves_on_to_the_next_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The oldest review's refill fails twice: Review picks again, not New passage."""
+    conn = passages(count=3)
+    one, two, _three = (row["id"] for row in list_passages(conn))
+    days = FakeDays(monkeypatch, conn)
+    session = days.session("day 1")
+    session.send({"button": "new"})
+    for reply in ("a", NEW, "b", STOP):
+        session.reply(reply)
+    # Use up passage 1's pool, and let no refill work.
+    conn.execute("UPDATE questions SET used = 1 WHERE passage_id = ?", (one,))
+    monkeypatch.setattr(nodes, "write_questions", lambda *_: [])
+
+    days.now += timedelta(days=5)
+    later = days.session("day 6")
+    assert later.send({"button": "review"})["label"] == "Review"
+    later.reply("an answer")
+
+    assert days.asked[-1][1] == two
+    assert skipped_passage_ids(conn) == {one}
+
+
+def test_clicking_at_random_loses_no_passage_and_asks_none_twice_in_a_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Months of random clicks, answers, flags, closed tabs and breaks, checked at every step.
+
+    The test keeps its own simple record of what was asked on which day, and
+    checks the tutor against it: what each button picks, its number, the line
+    above the question, and that every passage still has a way to come back.
+    ``random.Random(seed)`` gives the same clicks on every run, so a failure
+    can be repeated.
+    """
+    seen: Counter[str] = Counter()
+    for seed in range(RANDOM_RUNS):
+        rng = random.Random(seed)
+        # FSRS shifts longer gaps with Python's shared random numbers.
+        random.seed(seed)
+        # Many passages let reviews pile up past 20; few run out, so that both
+        # buttons end up with nothing to ask.
+        conn = passages(count=45 if seed % 2 == 0 else 8)
+        all_ids = {row["id"] for row in list_passages(conn)}
+        days = FakeDays(monkeypatch, conn)
+        write = days.write
+        # A write fails now and then; two in a row skip the passage.
+        monkeypatch.setattr(
+            nodes,
+            "write_questions",
+            lambda conn, passage, rng=rng, write=write: (
+                [] if rng.random() < 0.2 else write(conn, passage)
+            ),
+        )
+        monkeypatch.setattr(
+            nodes, "search", lambda conn, _query, rng=rng: _random_results(conn, rng)
+        )
+        for number in range(45):
+            _random_session(days, rng, f"seed {seed}, session {number}", all_ids, seen)
+            # Usually the next day or so; sometimes a break of weeks.
+            break_hours = rng.randint(300, 900) if rng.random() < 0.15 else rng.randint(2, 40)
+            days.now += timedelta(hours=break_hours)
+
+        # No passage twice in a study day, and no question twice at all.
+        pairs = [(day, passage) for day, passage, _question in days.asked]
+        questions = [question for _day, _passage, question in days.asked]
+        assert len(set(pairs)) == len(pairs)
+        assert len(set(questions)) == len(questions)
+        # Nothing is lost: far in the future, after the catching up that
+        # starts a session, every studied passage is waiting for review.
+        days.now += timedelta(days=36500)
+        days.session(f"seed {seed}, the end").send({"button": "review"})
+        studied = {passage for _day, passage, _question in days.asked}
+        skipped = skipped_passage_ids(conn)
+        assert set(waiting_reviews(conn, days.now)) == studied - skipped
+        seen["skipped"] += len(skipped)
+    # The clicks really did reach every case, so none of the checks was empty.
+    for case in (
+        "new", "review", "topic", "review owed", "no review waiting", "no new passage",
+        "nothing new on the topic", "skipped", "flagged", "closed tab",
+    ):  # fmt: skip
+        assert seen[case] > 0, f"the random clicks never reached: {case}"
+
+
+def _random_results(conn: sqlite3.Connection, rng: random.Random) -> list[tuple[float, Any]]:
+    """Stand in for ``search()``: up to 3 passages picked at random, as (score, passage) pairs."""
+    return [(0.8, row) for row in rng.sample(list_passages(conn), rng.randint(0, 3))]
+
+
+def _random_session(
+    days: FakeDays, rng: random.Random, name: str, all_ids: set[int], seen: Counter[str]
+) -> None:
+    """Run one session of random clicks, checking the tutor after each one.
+
+    Args:
+        days: The clock, the database and the record of what was asked.
+        rng: Where the random choices come from.
+        name: The session's id.
+        all_ids: Every passage's id.
+        seen: Counts the cases that came up, for the caller to check.
+    """
+    conn = days.conn
+    session = days.session(name)
+
+    def asked_before() -> set[int]:
+        return {passage for _day, passage, _question in days.asked}
+
+    def today() -> set[int]:
+        now_day = study_day(days.now)
+        return {passage for day, passage, _question in days.asked if day == now_day}
+
+    def waiting() -> list[int]:
+        now_text, done = utc_text(study_day(days.now)), today()
+        # Sorted here, not trusting the order it came in: by date, then book order.
+        dates = sorted((row["due"], row["passage_id"]) for row in list_due_dates(conn))
+        return [passage for due, passage in dates if due <= now_text and passage not in done]
+
+    def new_left() -> set[int]:
+        return all_ids - asked_before() - skipped_passage_ids(conn)
+
+    choice = _random_choice(rng)
+    note = session.send(choice)
+    for _turn in range(rng.randint(1, 9)):
+        # After every start and every turn, each passage is new, skipped,
+        # scheduled, or was only just asked.
+        scheduled = {row["passage_id"] for row in list_due_dates(conn)}
+        assert all_ids == new_left() | skipped_passage_ids(conn) | scheduled | today()
+        button = choice.get("button")
+        if note["pause"] == "next":
+            # Nothing to ask, so what was asked for really is empty.
+            assert note["shown"]["kind"] == "nothing_to_ask"
+            if button == "new":
+                assert not new_left()
+                seen["no new passage"] += 1
+            elif button == "review":
+                assert not waiting()
+                seen["no review waiting"] += 1
+            elif "Nothing new on" in note["shown"]["message"]:
+                seen["nothing new on the topic"] += 1
+        else:
+            passage = session.graph.get_state(session.config).values["passage_id"]
+            assert passage not in today()
+            is_new = passage not in asked_before()
+            assert note["label"].startswith("New passage" if is_new else "Review")
+            if button == "review":
+                assert passage == waiting()[0]
+            elif button == "new":
+                now_day = study_day(days.now)
+                first_studies = today() - {p for day, p, _q in days.asked if day != now_day}
+                reviews = today() - first_studies
+                owed = len(waiting()) > ALTERNATE_ABOVE and len(first_studies) > len(reviews)
+                assert passage == (waiting()[0] if owed else min(new_left()))
+                assert ("so every second question is one" in note["label"]) == owed
+                seen["review owed"] += owed
+            seen[button or "topic"] += 1
+            if rng.random() < 0.05:
+                seen["closed tab"] += 1
+                return  # closed before answering
+            days.now += timedelta(minutes=3)
+            days.verdicts = [rng.choice(["correct", "partly correct", "incorrect", None])]
+            note = session.reply("an answer")
+            if note["shown"].get("ask_agreement"):
+                note = session.reply({"stop": False, "topic": None, "grade": "correct"})
+            if rng.random() < 0.15:
+                flag = {"reason": "ambiguous", "note": None}
+                note = session.reply({"stop": False, "topic": None, "flag": flag})
+                seen["flagged"] += 1
+        assert note["counts"] == {"new": len(new_left()), "reviews": len(waiting())}
+        if rng.random() < 0.1:
+            seen["closed tab"] += 1
+            return  # closed with the grade still on the screen
+        choice = _random_choice(rng)
+        note = session.reply({"stop": False, "topic": None, **choice})
+    if note["pause"] == "next":
+        session.reply(STOP)
+
+
+def _random_choice(rng: random.Random) -> dict[str, str]:
+    """Pick what to study next: mostly the buttons, sometimes a typed topic."""
+    return rng.choice(
+        [{"button": "new"}, {"button": "new"}, {"button": "review"}, {"topic": "any topic"}]
+    )

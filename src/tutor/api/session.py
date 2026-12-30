@@ -6,9 +6,11 @@ resume, until the graph ends. A web page can't keep a loop running while you
 think: every click is a separate web request, which must finish and send its
 answer back. So the loop is cut into its passes, one per click:
 
-    Start  → start_session(topic)                              → the first note
-    Submit → resume_session(id, answer)                        → the next note
-    Next   → resume_session(id, {"stop": False, "topic": ...}) → the next note
+    (the page opens) → read_counts()                    → the buttons' numbers
+    Start  → start_session(topic or button)             → the first note
+    Submit → resume_session(id, answer)                 → the next note
+    Next   → resume_session(id, {"stop": False, "topic": None, "button": "review"})
+                                                        → the next note
     Stop   → resume_session(id, {"stop": True, "topic": None}) → None: it ended
 
 What ``input()`` did inside the loop (waiting for you) now happens between
@@ -32,7 +34,8 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from tutor.db import connect
-from tutor.graph.state import Context
+from tutor.graph.state import Context, utc_now
+from tutor.picking import counts_at_start
 
 
 class SessionLost(Exception):
@@ -43,22 +46,47 @@ class SessionLost(Exception):
     """
 
 
+def read_counts(db_path: Path) -> dict[str, int]:
+    """Count what's behind the two buttons for the start screen, where there's no session yet.
+
+    M4 concept "New and Review". During a session the numbers come with each
+    pause's note instead. Like every call here, it opens its own connection.
+
+    Args:
+        db_path: The tutor's database file.
+
+    Returns:
+        ``{"new": ..., "reviews": ...}``, from ``counts_at_start()``.
+    """
+    conn = connect(db_path)
+    try:
+        return counts_at_start(conn, utc_now())
+    finally:
+        conn.close()
+
+
 def start_session(
-    graph: CompiledStateGraph, db_path: Path, topic: str | None, answer_type: str = "typed"
+    graph: CompiledStateGraph,
+    db_path: Path,
+    topic: str | None,
+    button: str | None,
+    answer_type: str = "typed",
 ) -> tuple[str, dict]:
     """Start a new session: make its id, and run the graph to its first pause.
 
     Args:
         graph: The compiled study graph, built once for the whole server.
         db_path: The tutor's database file.
-        topic: The first turn's topic, or ``None`` for "You choose".
+        topic: The first turn's topic, or ``None`` when a button was pressed.
+        button: ``"new"`` (New passage) or ``"review"`` (Review), or ``None``
+            for a typed topic.
         answer_type: What the whole session asks: "typed", "mc" (multiple
             choice) or "mixed" (M3 concept "Multiple-choice questions").
 
     Returns:
         The new session id, and the first pause's note: ``{"pause":
         "answer", ...}`` with the question, or ``{"pause": "next", ...}`` when
-        the topic wasn't covered.
+        there was nothing to ask.
 
     Raises:
         RuntimeError: If the graph ended without pausing, which the graph's
@@ -68,7 +96,8 @@ def start_session(
     # uuid4() makes a random id that's practically never repeated; .hex is it
     # as 32 letters and digits, e.g. "3f9a…".
     session_id = uuid.uuid4().hex
-    note = _run(graph, db_path, session_id, {"topic": topic, "answer_type": answer_type})
+    start = {"topic": topic, "button": button, "answer_type": answer_type}
+    note = _run(graph, db_path, session_id, start)
     if note is None:
         raise RuntimeError("The study graph ended before its first pause.")
     return session_id, note
@@ -85,7 +114,8 @@ def resume_session(
         session_id: The id ``start_session()`` gave, sent back by the page.
         reply: What the paused node's ``interrupt()`` returns: your answer
             (text, or a multiple-choice pick's position) at the "answer"
-            pause, ``{"stop": ..., "topic": ...}`` at the "next" pause.
+            pause, ``{"stop": ..., "topic": ..., "button": ...}`` at the
+            "next" pause.
 
     Returns:
         The next pause's note, or ``None`` when the session ended (you stopped).
@@ -128,7 +158,8 @@ def _run(
         graph: The compiled study graph.
         db_path: The tutor's database file.
         session_id: The session's id: the thread id, and part of the context.
-        graph_input: ``{"topic": ...}`` to start, or ``Command(resume=...)`` to resume.
+        graph_input: ``{"topic": ..., "button": ...}`` to start, or
+            ``Command(resume=...)`` to resume.
 
     Returns:
         The note the pausing node handed to ``interrupt()``, or ``None`` when

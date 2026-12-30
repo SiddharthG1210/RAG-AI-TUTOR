@@ -11,7 +11,7 @@ The two pausing nodes (``ask`` and ``wait_for_next``) call ``interrupt()``,
 which only works inside a running graph, so ``tests/test_build.py`` tests
 them through the compiled graph.
 
-No node prints (M1 concept "API and UI"): ``show`` and ``not_covered`` return
+No node prints (M1 concept "API and UI"): ``show`` and ``nothing_to_ask`` return
 what to show as ``shown``, so these tests check the dict they return.
 """
 
@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fsrs import Card
 from langgraph.runtime import Runtime
 
 from tutor.db import (
@@ -29,7 +30,9 @@ from tutor.db import (
     get_question,
     list_passages,
     list_questions,
+    mark_question_used,
     save_attempt,
+    save_card,
     save_chapter,
     save_questions,
     save_skip,
@@ -39,7 +42,7 @@ from tutor.graph import nodes
 from tutor.graph.nodes import (
     catch_up,
     grade,
-    not_covered,
+    nothing_to_ask,
     pick_passage,
     pick_question,
     save_feedback,
@@ -50,6 +53,7 @@ from tutor.graph.nodes import (
 from tutor.graph.state import Context
 from tutor.ingest.pdf import Paragraph, Topic
 from tutor.llm import FreeLimitReached, UnusableAnswer
+from tutor.scheduling import schedule_answer
 
 GRADE = Grade(
     quotes=["much easier"],
@@ -93,11 +97,25 @@ def setup() -> tuple[sqlite3.Connection, Runtime[Context], list[int]]:
     return conn, Runtime(context=Context(conn=conn, session_id=SESSION)), ids
 
 
-def test_you_choose_picks_the_next_new_passage() -> None:
-    """With no topic, the first passage in book order is picked, and its write tries start at 0."""
+def days_later(conn: sqlite3.Connection, days: int) -> Context:
+    """Make a Context whose clock runs some days ahead of the real one.
+
+    Args:
+        conn: The database.
+        days: How many days ahead.
+
+    Returns:
+        The Context, for the usual session.
+    """
+    return Context(conn, SESSION, clock=lambda: datetime.now(UTC) + timedelta(days=days))
+
+
+def test_new_passage_picks_the_next_one_in_book_order() -> None:
+    """The first passage in book order is picked, and its write tries start at 0."""
     _conn, runtime, ids = setup()
-    assert pick_passage({"topic": None}, runtime) == {
+    assert pick_passage({"topic": None, "button": "new"}, runtime) == {
         "passage_id": ids[0],
+        "label": "New passage",
         "write_tries": 0,
         "nothing_new": False,
         # No answer type given: a typed turn, as before multiple choice.
@@ -105,11 +123,31 @@ def test_you_choose_picks_the_next_new_passage() -> None:
     }
 
 
-def test_you_choose_passes_over_a_skipped_passage() -> None:
-    """A skipped passage is never new again, so "You choose" moves on to the next one."""
+def test_new_passage_passes_over_a_skipped_one() -> None:
+    """A skipped passage is never new again, so New passage moves on to the next one."""
     conn, runtime, ids = setup()
     save_skip(conn, ids[0], "no question passed")
-    assert pick_passage({"topic": None}, runtime)["passage_id"] == ids[1]
+    assert pick_passage({"topic": None, "button": "new"}, runtime)["passage_id"] == ids[1]
+
+
+def test_review_picks_a_passage_once_its_due() -> None:
+    """Nothing to review on the day you study it; 2 days later the same button asks it."""
+    conn, runtime, ids = setup()
+    schedule_answer(conn, a_graded_answer(conn, ids[0]).attempt_id)
+    mark_question_used(conn, list_questions(conn, ids[0])[0]["id"])
+    state = {"topic": None, "button": "review"}
+    today = pick_passage(state, runtime)
+    assert (today["passage_id"], today["label"]) == (None, "")
+    later = pick_passage(state, Runtime(context=days_later(conn, 2)))
+    assert (later["passage_id"], later["label"]) == (ids[0], "Review")
+
+
+@pytest.mark.parametrize("state", [{"topic": None}, {"topic": None, "button": "you choose"}])
+def test_no_topic_and_no_known_button_fails_loudly(state: dict) -> None:
+    """The caller must say what to study: a guess would hide its mistake."""
+    _conn, runtime, _ids = setup()
+    with pytest.raises(ValueError, match="Give a topic, or the button"):
+        pick_passage(state, runtime)
 
 
 def test_a_typed_topic_picks_the_best_search_result(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,6 +163,7 @@ def test_a_typed_topic_picks_the_best_search_result(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(nodes, "search", fake_search)
     assert pick_passage({"topic": "classification"}, runtime) == {
         "passage_id": ids[1],
+        "label": "New passage",
         "write_tries": 0,
         "nothing_new": False,
         # No answer type given: a typed turn, as before multiple choice.
@@ -142,26 +181,24 @@ def test_a_typed_topic_passes_over_a_skipped_result(monkeypatch: pytest.MonkeyPa
     assert pick_passage({"topic": "classification"}, runtime)["passage_id"] == ids[1]
 
 
-def test_a_typed_topic_passes_over_a_passage_asked_this_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Typing the same topic again in a session moves on to the next-best passage.
+def test_a_typed_topic_passes_over_a_passage_asked_today(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same topic again on the same day moves on, whichever session asked it first.
 
-    An answer in another session doesn't count: that passage can come back.
+    The next day the best match can come back, as a review.
     """
     conn, runtime, ids = setup()
     first, second = list_passages(conn)
     save_questions(conn, ids[0], [a_question("Why?")], "v")
     question_id = list(conn.execute("SELECT id FROM questions"))[0]["id"]
     monkeypatch.setattr(nodes, "search", lambda _conn, _query: [(0.9, first), (0.8, second)])
+    topic = {"topic": "classification"}
+    assert pick_passage(topic, runtime)["passage_id"] == ids[0]
 
-    def answered_in(session_id: str) -> None:
-        save_attempt(conn, question_id, session_id, "a", "a", GRADE, True, "v", "m", "s")
-
-    answered_in("another session")
-    assert pick_passage({"topic": "classification"}, runtime)["passage_id"] == ids[0]
-    answered_in(SESSION)
-    assert pick_passage({"topic": "classification"}, runtime)["passage_id"] == ids[1]
+    save_attempt(conn, question_id, "another session", "a", "a", GRADE, True, "v", "m", "s")
+    mark_question_used(conn, question_id)
+    assert pick_passage(topic, runtime)["passage_id"] == ids[1]
+    tomorrow = pick_passage(topic, Runtime(context=days_later(conn, 1)))
+    assert (tomorrow["passage_id"], tomorrow["label"]) == (ids[0], "Review")
 
 
 @pytest.mark.parametrize(
@@ -181,6 +218,7 @@ def test_no_passage_for_a_typed_topic_records_none(
     # Close passages that were all left out mean "nothing new", not "not covered".
     assert pick_passage({"topic": "pizza recipes"}, runtime) == {
         "passage_id": None,
+        "label": "",
         "write_tries": 0,
         "nothing_new": skip_both,
         # No answer type given: a typed turn, as before multiple choice.
@@ -338,25 +376,77 @@ def test_show_an_unsupported_grade_packs_the_message_instead() -> None:
     }
 
 
-def test_not_covered_says_so_with_the_topic() -> None:
+def test_nothing_to_ask_says_the_material_doesnt_cover_a_topic() -> None:
     """Nothing close: PLAN.md's fallback message, naming what you typed, and no passage."""
     _conn, runtime, _ids = setup()
-    assert not_covered({"topic": "pizza recipes", "nothing_new": False}, runtime) == {
+    assert nothing_to_ask({"topic": "pizza recipes", "nothing_new": False}, runtime) == {
         "shown": {
-            "kind": "not_covered",
+            "kind": "nothing_to_ask",
             "message": "The material doesn't cover this: 'pizza recipes'.",
         }
     }
 
 
-def test_not_covered_says_when_there_is_nothing_new() -> None:
-    """Close passages, all asked this session: it says that, not "doesn't cover this"."""
+def test_nothing_to_ask_says_when_a_topic_has_nothing_new() -> None:
+    """Close passages, all asked today: it says that, not "doesn't cover this"."""
     _conn, runtime, _ids = setup()
-    message = not_covered({"topic": "classification", "nothing_new": True}, runtime)["shown"][
-        "message"
-    ]
-    assert "Nothing new on 'classification' this session" in message
+    state = {"topic": "classification", "nothing_new": True}
+    message = nothing_to_ask(state, runtime)["shown"]["message"]
+    assert "Nothing new on 'classification' today" in message
     assert "doesn't cover" not in message
+
+
+@pytest.mark.parametrize(
+    ("skips", "message"),
+    [
+        (0, "Every passage has been studied."),
+        (
+            1,
+            "Every passage has been studied, except 1 skipped because no usable question "
+            "could be written.",
+        ),
+    ],
+)
+def test_nothing_to_ask_says_when_every_passage_was_studied(skips: int, message: str) -> None:
+    """New passage with none left says so, and doesn't count a skipped passage as studied."""
+    conn, runtime, ids = setup()
+    for passage_id in ids[:skips]:
+        save_skip(conn, passage_id, "no question passed")
+    state = {"topic": None, "button": "new", "nothing_new": False}
+    assert nothing_to_ask(state, runtime)["shown"]["message"] == message
+
+
+@pytest.mark.parametrize(
+    ("now", "due", "message"),
+    [
+        (
+            datetime(2026, 12, 30, 12, tzinfo=UTC),
+            datetime(2026, 12, 31, 12, tzinfo=UTC),
+            "No reviews are waiting. The next one is due on 31 December, from 4 am.",
+        ),
+        (
+            datetime(2026, 12, 30, 12, tzinfo=UTC),
+            datetime(2027, 1, 2, 12, tzinfo=UTC),
+            "No reviews are waiting. The next one is due on 2 January 2027, from 4 am.",
+        ),
+    ],
+    ids=["this year", "next year"],
+)
+def test_review_says_when_the_next_one_is_due(now: datetime, due: datetime, message: str) -> None:
+    """The date, with its year only when that isn't this one."""
+    conn, _runtime, ids = setup()
+    save_card(conn, ids[0], Card(card_id=ids[0], due=due))
+    context = Context(conn, SESSION, clock=lambda: now)
+    state = {"topic": None, "button": "review", "nothing_new": False}
+    assert nothing_to_ask(state, Runtime(context=context))["shown"]["message"] == message
+
+
+def test_review_before_anything_was_studied_explains_when_reviews_start() -> None:
+    """No passage has a due date yet, so there's no date to give."""
+    _conn, runtime, _ids = setup()
+    state = {"topic": None, "button": "review", "nothing_new": False}
+    message = nothing_to_ask(state, runtime)["shown"]["message"]
+    assert "gets its first review a day or two after you study it" in message
 
 
 def test_skip_passage_saves_the_skip(caplog: pytest.LogCaptureFixture) -> None:
@@ -427,7 +517,7 @@ def test_save_feedback_flags_the_question_and_shows_the_reason() -> None:
 def test_save_feedback_refuses_a_turn_with_no_grade() -> None:
     """After "doesn't cover this", result is the last turn's: saving would mark the wrong one."""
     _conn, runtime, state = graded_turn()
-    shown = {"kind": "not_covered", "message": "…"}
+    shown = {"kind": "nothing_to_ask", "message": "…"}
 
     with pytest.raises(ValueError, match="no grade"):
         save_feedback({**state, "shown": shown, "feedback": {"grade": "correct"}}, runtime)
@@ -507,10 +597,10 @@ def a_graded_answer(conn: sqlite3.Connection, passage_id: int) -> GradedAnswer:
 
 
 @pytest.mark.parametrize(
-    ("kind", "has_card"), [("graded", True), ("no_support", True), ("not_covered", False)]
+    ("kind", "has_card"), [("graded", True), ("no_support", True), ("nothing_to_ask", False)]
 )
 def test_schedule_only_counts_a_turn_that_had_a_question(kind: str, has_card: bool) -> None:
-    """After a topic the material doesn't cover, ``result`` is the turn before's: hands off."""
+    """With nothing to ask, ``result`` is still the turn before's: hands off."""
     conn, runtime, ids = setup()
     result = a_graded_answer(conn, ids[0])
     assert schedule({"shown": {"kind": kind}, "result": result}, runtime) == {}
@@ -523,6 +613,5 @@ def test_catch_up_goes_by_the_contexts_clock() -> None:
     a_graded_answer(conn, ids[0])
     assert catch_up({}, runtime) == {}
     assert get_card(conn, ids[0]) is None
-    tomorrow = Context(conn, SESSION, clock=lambda: datetime.now(UTC) + timedelta(days=1))
-    catch_up({}, Runtime(context=tomorrow))
+    catch_up({}, Runtime(context=days_later(conn, 1)))
     assert get_card(conn, ids[0]) is not None
