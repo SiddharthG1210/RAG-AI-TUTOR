@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tutor.api.session import SessionLost, resume_session, start_session
+from tutor.api.session import SessionLost, read_counts, resume_session, start_session
 from tutor.db import connect, list_passages, save_attempt, save_chapter, save_questions
 from tutor.grading import Grade, GradedAnswer
 from tutor.graph import nodes
@@ -68,16 +68,26 @@ def fake_grading(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_start_session_makes_an_id_and_stops_at_the_first_pause(tmp_path: Path) -> None:
     """Start: a new 32-character id, and the "answer" pause's note with the question."""
-    session_id, note = start_session(build_graph(), make_db(tmp_path), None)
+    session_id, note = start_session(build_graph(), make_db(tmp_path), None, "new")
     assert len(session_id) == 32
-    assert note == {"pause": "answer", "question": "Why?"}
+    assert note == {"pause": "answer", "label": "New passage", "question": "Why?"}
+
+
+@pytest.mark.usefixtures("fake_grading")
+def test_read_counts_needs_no_session_and_follows_every_answer(tmp_path: Path) -> None:
+    """The start screen's numbers: 1 new passage before the only one is studied, 0 after."""
+    graph, path = build_graph(), make_db(tmp_path)
+    assert read_counts(path) == {"new": 1, "reviews": 0}
+    session_id, _note = start_session(graph, path, None, "new")
+    note = resume_session(graph, path, session_id, "it is easier")
+    assert note["counts"] == read_counts(path) == {"new": 0, "reviews": 0}
 
 
 def test_every_session_gets_its_own_id(tmp_path: Path) -> None:
     """Two Starts, even on the same graph, are two separate sessions."""
     graph, path = build_graph(), make_db(tmp_path)
-    first, _note = start_session(graph, path, None)
-    second, _note = start_session(graph, path, None)
+    first, _note = start_session(graph, path, None, "new")
+    second, _note = start_session(graph, path, None, "new")
     assert first != second
 
 
@@ -85,7 +95,7 @@ def test_every_session_gets_its_own_id(tmp_path: Path) -> None:
 def test_resume_grades_the_answer_and_hands_out_what_to_show(tmp_path: Path) -> None:
     """Submit: the answer is graded, and the "next" pause hands out the grade and the passage."""
     graph, path = build_graph(), make_db(tmp_path)
-    session_id, _note = start_session(graph, path, None)
+    session_id, _note = start_session(graph, path, None, "new")
 
     note = resume_session(graph, path, session_id, "it is easier")
 
@@ -102,7 +112,7 @@ def test_resume_grades_the_answer_and_hands_out_what_to_show(tmp_path: Path) -> 
 def test_stop_ends_the_session(tmp_path: Path) -> None:
     """Stop: the graph runs to its end, so there's no note, and nothing is left to resume."""
     graph, path = build_graph(), make_db(tmp_path)
-    session_id, _note = start_session(graph, path, None)
+    session_id, _note = start_session(graph, path, None, "new")
     resume_session(graph, path, session_id, "it is easier")
 
     assert resume_session(graph, path, session_id, STOP) is None
@@ -123,7 +133,7 @@ def test_a_new_graph_has_lost_every_session(tmp_path: Path) -> None:
     never find the session it should resume.
     """
     path = make_db(tmp_path)
-    session_id, _note = start_session(build_graph(), path, None)
+    session_id, _note = start_session(build_graph(), path, None, "new")
     with pytest.raises(SessionLost):
         resume_session(build_graph(), path, session_id, "an answer")
 
@@ -137,7 +147,7 @@ def test_each_click_can_run_in_a_different_thread(tmp_path: Path) -> None:
     clicks would.
     """
     graph, path = build_graph(), make_db(tmp_path)
-    session_id, _note = start_session(graph, path, None)
+    session_id, _note = start_session(graph, path, None, "new")
 
     # A pool with one worker thread; .result() waits for the call to finish
     # there, and re-raises here anything it raised.

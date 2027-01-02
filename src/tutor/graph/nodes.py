@@ -9,10 +9,10 @@ next, and its routing functions choose between edges by reading the state.
 
 The turn, with the keys each node adds:
 
-    {"topic": ...}
+    {"topic": ...} or {"button": "new" / "review"}
        │ catch_up       once per session: schedules answers left over from earlier days (M4)
-       │ pick_passage   search() for a typed topic, else next_new_passage()
-    + passage_id (None: nothing close enough), write_tries = 0
+       │ pick_passage   search() for a typed topic, pick_new() or pick_review() for a button
+    + passage_id (None: nothing to ask), label, write_tries = 0
        │ pick_question  next_unused_question(), writing questions first if the pool is empty
     + question_id (None: no question passed), write_tries + 1 if it wrote
        │ ask            PAUSE 1: hands the question out with interrupt(), takes the answer back in
@@ -21,8 +21,8 @@ The turn, with the keys each node adds:
     + result
        │ show           packs the grade and the passage, ready to show
     + shown
-       │ wait_for_next  PAUSE 2: hands out shown; asks for the next topic, "You choose", or stop
-    + topic, stop
+       │ wait_for_next  PAUSE 2: hands out shown and the buttons' numbers; asks what's next
+    + topic or button, stop
        │ schedule       FSRS picks the day the passage comes back, from your final grade (M4)
     (not stopping: back to pick_passage for the next turn)
 
@@ -54,8 +54,12 @@ path. ``pick_passage`` also decides the turn's type (``turn_type``), and three
 steps look at it: ``pick_question`` uses that type's pool, ``ask`` hands out
 the options too and gets a position back, and ``grade`` compares it in code.
 
-Three more nodes sit on the forks: ``not_covered`` packs "the material doesn't
-cover this" as ``shown`` (a typed topic with no passage close enough);
+**The two buttons** (M4 concept "New and Review"). ``tutor.picking`` decides
+which passage each one gives, and counts what's behind it. No passage is
+picked twice on the same study day, by a button or a typed topic.
+
+Three more nodes sit on the forks: ``nothing_to_ask`` packs a message as
+``shown`` when no passage was picked (e.g. "the material doesn't cover this");
 ``fall_back_to_typed`` turns a multiple-choice turn into a typed one when the
 passage's MC questions failed twice; and ``skip_passage`` saves a passage
 whose typed questions failed twice, so it's never picked again. A node that
@@ -82,6 +86,7 @@ caller can tell the two pauses apart.
 import dataclasses
 import logging
 import sqlite3
+from datetime import datetime, timedelta
 
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
@@ -94,9 +99,7 @@ from tutor.db import (
     get_passage,
     get_question,
     mark_question_used,
-    next_new_passage,
     next_unused_question,
-    passages_asked_in_session,
     save_skip,
     skipped_passage_ids,
 )
@@ -112,9 +115,22 @@ from tutor.graph.agent import ask_the_book, build_agent_graph, shown_answer
 from tutor.graph.state import Context, State
 from tutor.llm import UnusableAnswer
 from tutor.mc import grade_pick, load_options, type_for_turn, write_mc_questions
+from tutor.picking import (
+    asked_today,
+    count_choices,
+    next_review_day,
+    pick_new,
+    pick_review,
+    question_label,
+)
 from tutor.questions import write_questions
 from tutor.retrieval.search import search
-from tutor.scheduling import schedule_answer, schedule_missed_answers
+from tutor.scheduling import (
+    STUDY_DAY_START,
+    schedule_answer,
+    schedule_missed_answers,
+    study_day,
+)
 
 MAX_WRITE_TRIES = 2
 """How many times a passage's questions are written before it's skipped
@@ -146,67 +162,70 @@ def catch_up(state: State, runtime: Runtime[Context]) -> dict:
 
 
 def pick_passage(state: State, runtime: Runtime[Context]) -> dict:
-    """Pick the turn's passage: the closest one to a typed topic, or the next new one.
+    """Pick the turn's passage: for a typed topic, for New passage, or for Review.
 
-    Skipped passages are passed over either way. For a typed topic, so are
-    the passages you've been asked about in this session, so typing the same
-    topic again moves on to the next-best passage (one question per passage
-    per session). Picking a passage starts its count of question-writing
-    tries again at 0, and settles whether this turn is typed or multiple
-    choice (``type_for_turn()``).
+    A passage is picked at most once per study day, whichever way you ask
+    for it, and a skipped one never is. So a topic typed again moves on to
+    its next-best passage. For the buttons, ``tutor.picking`` does the work.
+
+    Picking a passage starts its count of question-writing tries again at 0,
+    and settles whether this turn is typed or multiple choice
+    (``type_for_turn()``). When a passage is skipped, the loop comes back
+    here with the same topic or button still in the state, and picks again.
 
     Args:
-        state: Needs ``topic``, and reads ``answer_type`` (typed if missing).
-        runtime: Gives the database connection, as ``runtime.context.conn``,
-            and the session id.
+        state: Needs ``topic`` or ``button``, and reads ``answer_type``
+            (typed if missing).
+        runtime: Gives the database connection, the session id and the clock.
 
     Returns:
-        ``{"passage_id": ..., "write_tries": 0, "nothing_new": ...,
-        "turn_type": ...}``.
-        ``passage_id`` is ``None`` when no passage is close enough to the
-        typed topic (``nothing_new`` False), or every close one was asked
-        this session or skipped (``nothing_new`` True).
+        ``{"passage_id": ..., "label": ..., "write_tries": 0, "nothing_new":
+        ..., "turn_type": ...}``. ``passage_id`` is ``None`` when there's
+        nothing to ask; ``nothing_to_ask`` then says why. ``label`` is the
+        line above the question.
 
     Raises:
-        ValueError: From ``next_new_passage()``, if every passage has been
-            asked about or skipped.
+        ValueError: If there's no topic, and the button isn't "new" or "review".
     """
     conn = runtime.context.conn
-    topic = state["topic"]
+    # Read the clock once, so everything below agrees on what day it is.
+    now = runtime.context.clock()
+    topic = state.get("topic")
+    button = state.get("button")
     nothing_new = False
-    if topic is None:
-        # "You choose": the first passage in book order with no question
-        # asked yet; next_new_passage() already leaves skipped ones out.
-        passage_id = next_new_passage(conn)["id"]
-    else:
+    if topic is not None:
         # A typed topic: search() gives up to 3 (score, passage) pairs, best
         # first, only those above the cut-off (PLAN.md › Topic search). Take
-        # the best one that isn't skipped or already asked this session.
-        # "|" joins two sets. next(..., None) gives the first item of the
-        # generator, or None when it has none, which the routing function
-        # sends to "topic_not_covered".
+        # the best one that isn't skipped or already asked today.
         results = search(conn, topic)
-        session_id = runtime.context.session_id  # this run's id, e.g. "3f9a…"
-        asked = passages_asked_in_session(conn, session_id)  # a set, e.g. {12, 13}
+        studied, reviewed = asked_today(conn, now)  # two sets, e.g. {12} and {13}
         skipped = skipped_passage_ids(conn)  # a set, e.g. {40}
-        left_out = asked | skipped  # "|" joins two sets: {12, 13, 40}
+        left_out = studied | reviewed | skipped  # "|" joins sets: {12, 13, 40}
 
         # next(..., None) means: give the first item from the list that search()
         # creates which is also not left out, and if no such passage is found,
-        # return None.
+        # return None, which the routing function sends to "nothing_to_ask".
         passage_id = next(
             (passage["id"] for _score, passage in results if passage["id"] not in left_out),
             None,
         )
         # Close passages exist, but every one was left out: nothing NEW on
-        # this topic this session (rather than nothing close at all).
+        # this topic today (rather than nothing close at all).
         nothing_new = passage_id is None and bool(results)
+    elif button == "new":
+        passage_id = pick_new(conn, now)
+    elif button == "review":
+        passage_id = pick_review(conn, now)
+    else:
+        raise ValueError(f'Give a topic, or the button "new" or "review", not {button!r}.')
     # Counting this session's attempts, instead of keeping a turn counter in
     # the state, gives the same answer if a skipped passage brings us back here.
     answered = count_session_attempts(conn, runtime.context.session_id)
     turn_type = type_for_turn(state.get("answer_type", "typed"), answered)
     return {
         "passage_id": passage_id,
+        # Worked out now, because after the answer the passage isn't new any more.
+        "label": "" if passage_id is None else question_label(conn, passage_id, button, now),
         "write_tries": 0,
         "nothing_new": nothing_new,
         "turn_type": turn_type,
@@ -293,7 +312,7 @@ def ask(state: State, runtime: Runtime[Context]) -> dict:
     resuming; ``grade_answer()`` refuses one too, loudly.
 
     Args:
-        state: Needs ``question_id``.
+        state: Needs ``question_id`` and ``label``.
         runtime: Gives the database connection.
 
     Returns:
@@ -304,12 +323,12 @@ def ask(state: State, runtime: Runtime[Context]) -> dict:
     question = get_question(runtime.context.conn, state["question_id"])
     # pause 1.
     # 1. Call interrupt() with what the caller needs to show you:
-    #    {"pause": "answer", "question": <the question's text>}.
+    #    {"pause": "answer", "label": "Review", "question": <the question's text>}.
     #    1st run: the graph stops here. On resume: interrupt() returns your answer.
     #    A multiple-choice question adds "options", the 4 texts in order. Only
     #    the texts: the note goes to the caller, and it mustn't give away which
     #    one is right before you've answered.
-    note = {"pause": "answer", "question": question["text"]}
+    note = {"pause": "answer", "label": state["label"], "question": question["text"]}
     if question["type"] == "mc":
         note["options"] = [option.text for option in load_options(question)]
     answer = interrupt(note)
@@ -335,8 +354,8 @@ def grade(state: State, runtime: Runtime[Context]) -> dict:
     """
     conn = runtime.context.conn
     question = get_question(conn, state["question_id"])
-    # The session id is saved with the attempt, so pick_passage can tell
-    # which passages were asked this session.
+    # The session id is saved with the attempt, so pick_passage can count
+    # this session's turns (a mixed session asks multiple choice every 3rd).
     session_id = runtime.context.session_id
     if question["type"] == "mc":
         result = grade_pick(conn, question, state["answer"], session_id)
@@ -476,30 +495,71 @@ def show(state: State, runtime: Runtime[Context]) -> dict:
     return {"shown": pack_shown(conn, state["passage_id"], state["question_id"], state["result"])}
 
 
-def not_covered(state: State, runtime: Runtime[Context]) -> dict:
-    """Pack why the typed topic gave no passage: nothing close, or nothing new this session.
+def nothing_to_ask(state: State, runtime: Runtime[Context]) -> dict:
+    """Pack why no passage was picked, for a typed topic or for either button.
 
-    "The material doesn't cover this" is PLAN.md's fallback message. When
-    close passages exist but you've already been asked about each one this
-    session, that message would be wrong, so it says so instead. Either way
-    the session goes on: the next pause asks for another topic.
+    - **A typed topic:** "The material doesn't cover this" is PLAN.md's
+      fallback message. When close passages exist but you've already been
+      asked about each one today, that would be wrong, so it says so instead.
+    - **New passage:** every passage has been studied (or skipped).
+    - **Review:** no review is waiting, and when the next one is due.
+
+    Either way the session goes on: the next pause asks what's next.
 
     The message is written here, once, so the page and the terminal say the
     same words.
 
     Args:
-        state: Needs ``topic`` and ``nothing_new``.
-        runtime: Unused; every node takes it.
+        state: Needs ``topic`` and ``nothing_new``, or ``button``.
+        runtime: Gives the database connection and the clock.
 
     Returns:
-        ``{"shown": {"kind": "not_covered", "message": ...}}``: no grade and
-        no passage, only the message.
+        ``{"shown": {"kind": "nothing_to_ask", "message": ...}}``: no grade
+        and no passage, only the message.
     """
-    if state["nothing_new"]:
-        message = f"Nothing new on {state['topic']!r} this session: you've had every close passage."
+    conn = runtime.context.conn
+    topic = state.get("topic")
+    if topic is not None:
+        if state["nothing_new"]:
+            message = f"Nothing new on {topic!r} today: you've had every close passage."
+        else:
+            message = f"The material doesn't cover this: {topic!r}."
+    elif state["button"] == "new":
+        message = "Every passage has been studied"
+        skipped = len(skipped_passage_ids(conn))
+        if skipped:
+            message += f", except {skipped} skipped because no usable question could be written"
+        message += "."
     else:
-        message = f"The material doesn't cover this: {state['topic']!r}."
-    return {"shown": {"kind": "not_covered", "message": message}}
+        message = next_review_message(conn, runtime.context.clock())
+    return {"shown": {"kind": "nothing_to_ask", "message": message}}
+
+
+def next_review_message(conn: sqlite3.Connection, now: datetime) -> str:
+    """Write what Review says when nothing is waiting: when the next review is due.
+
+    Args:
+        conn: An open connection.
+        now: The time now, in UTC.
+
+    Returns:
+        e.g. "No reviews are waiting. The next one is due on 31 December,
+        from 4 am."
+    """
+    day = next_review_day(conn, now)
+    if day is None:
+        return (
+            "No reviews are waiting. A passage gets its first review a day or two "
+            "after you study it."
+        )
+    # The year only when it isn't this one. "%B" is the month's full name;
+    # day.day is the day without a leading zero, which strftime can't write
+    # the same way on every system.
+    date = f"{day.day} {day:%B}" + (f" {day.year}" if day.year != study_day(now).year else "")
+    # The hour matters after midnight: at 1 am on 31 December, the study day
+    # is still the 30th. Dividing two timedeltas with // counts whole hours.
+    hour = STUDY_DAY_START // timedelta(hours=1)
+    return f"No reviews are waiting. The next one is due on {date}, from {hour} am."
 
 
 def skip_passage(state: State, runtime: Runtime[Context]) -> dict:
@@ -574,8 +634,8 @@ def save_feedback(state: State, runtime: Runtime[Context]) -> dict:
         next pause doesn't save it twice.
 
     Raises:
-        ValueError: If the turn had no grade (a topic the material doesn't
-            cover). ``result`` and ``question_id`` would then still be the
+        ValueError: If the turn had no grade (there was nothing to ask).
+            ``result`` and ``question_id`` would then still be the
             previous turn's, so saving would mark the wrong attempt. The page
             and the terminal only offer feedback after a grade.
     """
@@ -601,11 +661,13 @@ def save_feedback(state: State, runtime: Runtime[Context]) -> dict:
 
 
 def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
-    """Pause 2: hand out what the turn shows, then take a topic, "You choose", a question, or stop.
+    """Pause 2: hand out what the turn shows, then take a topic, a button, a question, or stop.
 
     It's the same choice as at the start of a session. Your reply sets the
-    next turn's ``topic``, so a new topic leads somewhere new (and the same
-    topic typed again moves on to its next-best passage). During this pause
+    next turn's ``topic`` or ``button`` (New passage or Review), so a new
+    topic leads somewhere new (and the same topic typed again moves on to its
+    next-best passage). The number on each button is counted here, each time
+    the pause comes round, because every answer changes them. During this pause
     you can also ask the book a question (M2): the reply then carries
     ``"ask"``, the routing function sends it to ``ask_book``, and this pause
     comes round again with the answer. "Grade is wrong" and "Flag" (M3) work
@@ -617,34 +679,43 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     carries ``"grade"``, and ``save_feedback`` saves it as a sampled mark.
 
     Both paths into this node write ``shown`` first (``show`` after a grade,
-    ``not_covered`` otherwise), so the note always describes this turn.
+    ``nothing_to_ask`` otherwise), so the note always describes this turn.
 
     Args:
-        state: Needs ``shown``, and reads ``book_answer`` if there is one;
-            it hands both out with the pause.
-        runtime: Unused; every node takes it.
+        state: Needs ``shown`` and ``label``, and reads ``book_answer`` if
+            there is one; it hands them out with the pause.
+        runtime: Gives the database connection and the clock, to count
+            what's behind each button.
 
     Returns:
-        ``{"stop": ..., "topic": ..., "book_question": ..., "feedback": ...,
-        "book_answer": None}``: the first four from the caller's reply;
-        ``book_answer`` is cleared once it has been handed out.
+        ``{"stop": ..., "topic": ..., "button": ..., "book_question": ...,
+        "feedback": ..., "book_answer": None}``: all from the caller's reply,
+        except ``book_answer``, which is cleared once it has been handed out.
 
     Raises:
         ValueError: If "Is this grade right?" is pending and the reply
             doesn't answer it (it has no ``"grade"``).
     """
     # pause 2.
-    # 1. Call interrupt() with {"pause": "next", "shown": <what to show>,
-    #    "book_answer": <the last question's answer, or None>}. Reading the
-    #    state is a harmless read: on resume this line runs again and reads
-    #    the same values. .get(), because book_answer only exists once
-    #    ask_book or this node has written it.
+    # 1. Call interrupt() with {"pause": "next", "label": <the line above the
+    #    question>, "shown": <what to show>, "book_answer": <the last
+    #    question's answer, or None>, "counts": {"new": 38, "reviews": 9}}.
+    #    Reading the state and counting are harmless reads: on resume they run
+    #    again. .get(), because book_answer only exists once ask_book or this
+    #    node has written it.
     #    On resume, it returns the caller's reply: a dict like
-    #    {"stop": False, "topic": "gradient descent"}. "topic": None means
-    #    "You choose"; "stop": True means end the session; an "ask" key holds
-    #    a question for Ask the book; a "grade" or "flag" key holds feedback.
+    #    {"stop": False, "topic": "gradient descent"}. "topic": None comes
+    #    with "button": "new" or "review"; "stop": True means end the session;
+    #    an "ask" key holds a question for Ask the book; a "grade" or "flag"
+    #    key holds feedback.
     reply = interrupt(
-        {"pause": "next", "shown": state["shown"], "book_answer": state.get("book_answer")}
+        {
+            "pause": "next",
+            "label": state["label"],
+            "shown": state["shown"],
+            "book_answer": state.get("book_answer"),
+            "counts": count_choices(runtime.context.conn, runtime.context.clock()),
+        }
     )
     # 2. A grade in the fixed sample (M3 concept "Measuring the grader") must
     #    be answered before anything else: a sample you could skip would
@@ -653,20 +724,21 @@ def wait_for_next(state: State, runtime: Runtime[Context]) -> dict:
     #    terminal only offer the answer then, so a reply without "grade" is
     #    a bug in the caller. Raising here leaves the session paused where
     #    it was: the checkpointer still holds the state from before.
-    #    .get(), because not_covered's shown has no feedback keys.
+    #    .get(), because nothing_to_ask's shown has no feedback keys.
     if state["shown"].get("ask_agreement") and "grade" not in reply:
         raise ValueError(
             "This grade is in the grading report's sample: "
             "answer 'Is this grade right?' before moving on."
         )
-    # 3. Return the reply's "stop", "topic", "ask" (as book_question) and
-    #    feedback, so the routing function can choose, and clear book_answer:
+    # 3. Return the reply's "stop", "topic", "button", "ask" (as
+    #    book_question) and feedback, so the routing function can choose, and clear book_answer:
     #    it's been shown. The feedback dict keeps only the "grade" and "flag"
     #    keys the reply has; an empty one becomes None ("no feedback").
     feedback = {key: reply[key] for key in ("grade", "flag") if key in reply}
     return {
         "stop": reply["stop"],
         "topic": reply["topic"],
+        "button": reply.get("button"),
         "book_question": reply.get("ask"),
         "feedback": feedback or None,
         "book_answer": None,
@@ -688,8 +760,9 @@ def schedule(state: State, runtime: Runtime[Context]) -> dict:
     Returns:
         ``{}``: the schedule lives in the database, not the state.
     """
-    # A topic the material doesn't cover had no question, so there's nothing
-    # to schedule: result would still be the turn before's.
+    # With nothing to ask (a topic the material doesn't cover, no review
+    # waiting) there was no question, so there's nothing to schedule: result
+    # would still be the turn before's.
     if state["shown"]["kind"] in ("graded", "no_support"):
         schedule_answer(runtime.context.conn, state["result"].attempt_id)
     return {}

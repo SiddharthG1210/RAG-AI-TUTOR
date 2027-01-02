@@ -50,7 +50,7 @@ from tutor.config import get_settings
 from tutor.db import list_questions, save_attempt, save_mc_questions
 from tutor.grading import Grade, GradedAnswer, tidy_answer
 from tutor.llm import complete_structured, load_prompt
-from tutor.questions import cut_source_phrase, mentions_the_source
+from tutor.questions import cut_source_phrase, is_repeat, mentions_the_source
 from tutor.quotes import normalize, quote_in_passage
 
 MC_REASONING = "low"
@@ -275,8 +275,9 @@ def write_mc_questions(
 
     # 3. The checks. First cut "according to the passage" from each question,
     #    as for typed ones; then keep a question only if its quote is really
-    #    in the passage, it no longer mentions the passage, it makes sense on
-    #    its own, and its options can be shown.
+    #    in the passage, it no longer mentions the passage, it isn't one the
+    #    passage already has, it makes sense on its own, and its options can
+    #    be shown.
     cut = [
         q.model_copy(update={"question": cut_source_phrase(q.question)})
         for q in question_set.questions
@@ -286,6 +287,7 @@ def write_mc_questions(
         for q in cut
         if quote_in_passage(q.quote, passage["text"])
         and not mentions_the_source(q.question)
+        and not is_repeat(q.question, earlier)
         and not CANT_STAND_ALONE.search(q.question)
         and options_are_usable(q)
     ]

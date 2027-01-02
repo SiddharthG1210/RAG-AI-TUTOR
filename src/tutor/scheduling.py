@@ -38,12 +38,13 @@ The chain, with the "Classification" example (passage 21, first study, graded
 ``schedule_passage()`` runs the whole chain, and ``schedule_answer()`` decides
 whether an answer gets that far: each answer counts once, and a passage is
 rated at most once per study day. Two steps of the study loop
-(``tutor.graph.nodes``) start it:
+(``tutor.graph.nodes``) start it, and so does the start screen, which counts
+the waiting reviews before any session exists (``tutor.picking``):
 
-    you press Next or Stop ──► schedule ──► schedule_answer()  this turn's answer
-    a session starts ────────► catch_up ──► schedule_missed_answers()
-                                               └─► schedule_answer()  each answer that
-                                                   never reached Next or Stop
+    you move on or stop ─────► schedule ─────────► schedule_answer()  this turn's answer
+    a session starts ────────► catch_up ─────────► schedule_missed_answers()
+    the start screen counts ─► counts_at_start ──►    └─► schedule_answer()  each answer
+                                                          that never got that far
 
 Next and Stop come after your last chance to correct the grade or flag the
 question, so FSRS always gets your final grade.
@@ -245,6 +246,21 @@ def study_day(moment: datetime, zone: tzinfo | None = None) -> datetime:
     return datetime(day.year, day.month, day.day, 12, tzinfo=UTC)
 
 
+def saved_on(timestamp: str) -> datetime:
+    """Find the study day a time saved by SQLite falls on.
+
+    Args:
+        timestamp: What SQLite's CURRENT_TIMESTAMP wrote, e.g. "2026-10-22
+            12:25:32".
+
+    Returns:
+        The study day, as ``study_day()`` writes it.
+    """
+    # CURRENT_TIMESTAMP is in UTC, but its text doesn't say so. replace()
+    # adds the missing time zone.
+    return study_day(datetime.fromisoformat(timestamp).replace(tzinfo=UTC))
+
+
 def answered_on(attempt: sqlite3.Row) -> datetime:
     """Find the study day an answer was given on.
 
@@ -254,9 +270,7 @@ def answered_on(attempt: sqlite3.Row) -> datetime:
     Returns:
         The study day, as ``study_day()`` writes it.
     """
-    # SQLite's CURRENT_TIMESTAMP is in UTC, but its text ("2026-10-22
-    # 12:25:32") doesn't say so. replace() adds the missing time zone.
-    return study_day(datetime.fromisoformat(attempt["created_at"]).replace(tzinfo=UTC))
+    return saved_on(attempt["created_at"])
 
 
 def load_result(conn: sqlite3.Connection, attempt: sqlite3.Row) -> GradedAnswer:

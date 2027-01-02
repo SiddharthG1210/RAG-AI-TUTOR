@@ -11,6 +11,7 @@ the server and puts the returned values on the page. Only what a function
 Every click takes the same path:
 
     click → a handler: on_study(), on_submit(), on_ask(), on_feedback() or on_stop()
+      (the page opening counts as one: start_screen())
           → start_session() or resume_session() (session.py) → the pause note
           → screen_after() → a Screen: the whole page as plain values
           → render() (inside build_page) → the boxes' new values
@@ -49,6 +50,14 @@ or mixed. A multiple-choice question shows its 4 options as round buttons in
 place of the answer box. After the grade, every option is listed with why it's
 wrong, and "Your feedback" offers only the flag, because code did the grading.
 
+**New passage and Review** (M4 concept "New and Review"). Next to the topic
+box, one button asks a passage you've never studied and the other asks the
+one that has waited longest for review, each with how many are behind it. The
+numbers change with every answer, so every screen that offers the choice
+brings fresh ones: from the pause's note during a session, and from
+``read_counts()`` on the start screen. A line above each question says
+whether it's a new passage or a review.
+
 A second tab, "Grading report", shows the report (``tutor.report``): it's
 built afresh from the database each time you open the tab.
 """
@@ -59,7 +68,7 @@ from pathlib import Path
 import gradio as gr
 from langgraph.graph.state import CompiledStateGraph
 
-from tutor.api.session import SessionLost, resume_session, start_session
+from tutor.api.session import SessionLost, read_counts, resume_session, start_session
 from tutor.db import connect
 from tutor.feedback import FLAG_REASONS, SAMPLE_EVERY, sample_choices
 from tutor.llm import FreeLimitReached
@@ -73,15 +82,12 @@ CREDIT = (
 )
 """The book's credit, shown under every passage (PLAN.md › Citations)."""
 
-START_PROMPT = "**What do you want to study?** Type a topic, or let the tutor choose."
-NEXT_PROMPT = "**Next:** type a topic, let the tutor choose, or stop."
+START_PROMPT = "**What do you want to study?** Type a topic, or press New passage or Review."
+NEXT_PROMPT = "**Next:** type a topic, press New passage or Review, or stop."
 
-SESSION_ENDED = "Session ended. Type a topic or press You choose to start a new one."
+SESSION_ENDED = "Session ended."
 FREE_LIMIT = "Free limit reached: Groq's free tier is used up for now. Try again later."
-SESSION_LOST = (
-    "This session was lost when the server restarted. "
-    "Type a topic or press You choose to start a new one."
-)
+SESSION_LOST = "This session was lost when the server restarted."
 SAMPLE_PROMPT = (
     f"**Is this grade right?** 1 grade in every {SAMPLE_EVERY} is checked like this, to measure "
     "how often the tutor grades the way you would (see the Grading report tab). "
@@ -100,6 +106,7 @@ class Screen:
         session_id: The session this tab is in, or ``None`` on the start
             screen (no session running).
         status: A line at the top, e.g. "Session ended.", or "" for none.
+        label: The line above the question: "New passage" or "Review".
         question: The question's text, or ``None`` to hide the question, the
             answer box and Submit.
         answer: The text in the answer box.
@@ -111,9 +118,11 @@ class Screen:
         passage_label: The passage box's title, e.g. "The passage: 1.3.1.2
             Classification, page 23–24".
         passage: The passage's text, or ``None`` to hide it and the credit.
-        choosing: True to show the topic box and the Study this topic / You
-            choose buttons (plus Stop, during a session). During a session it
-            also shows the Ask the book box.
+        choosing: True to show the topic box and the Study this topic / New
+            passage / Review buttons (plus Stop, during a session). During a
+            session it also shows the Ask the book box.
+        new_left: The number on New passage: the passages left to study.
+        waiting: The number on Review: the reviews waiting.
         book_answer: Markdown for the last Ask the book question: the cited
             answer, or the message shown instead. ``None`` hides it.
         grade_choices: The verdicts the grade picker offers, or ``None`` to
@@ -132,6 +141,7 @@ class Screen:
 
     session_id: str | None
     status: str = ""
+    label: str = ""
     question: str | None = None
     answer: str = ""
     answering: bool = False
@@ -139,6 +149,8 @@ class Screen:
     passage_label: str = ""
     passage: str | None = None
     choosing: bool = True
+    new_left: int = 0
+    waiting: int = 0
     book_answer: str | None = None
     grade_choices: tuple[str, ...] | None = None
     grade_label: str = ""
@@ -151,7 +163,7 @@ def result_markdown(shown: dict) -> str:
     """Write the grade as Markdown, or the message that replaces it.
 
     Args:
-        shown: What the ``show`` or ``not_covered`` node packed, from the
+        shown: What the ``show`` or ``nothing_to_ask`` node packed, from the
             "next" pause's note.
 
     Returns:
@@ -163,7 +175,7 @@ def result_markdown(shown: dict) -> str:
         flag after "I couldn't find support for this grade".
     """
     if shown["kind"] != "graded":
-        # not_covered has no feedback keys; no_support has them.
+        # nothing_to_ask has no feedback keys; no_support has them.
         return "\n".join([shown["message"], *feedback_lines(shown)])
     reused = " (reused: you gave this answer before)" if shown["reused"] else ""
     lines = [f"**Verdict: {shown['verdict']}**{reused}", *feedback_lines(shown)]
@@ -208,7 +220,7 @@ def feedback_lines(shown: dict) -> list[str]:
 
     Args:
         shown: What the ``show`` or ``save_feedback`` node packed. A
-            ``not_covered`` one has no feedback keys, so ``.get()`` reads them.
+            ``nothing_to_ask`` one has no feedback keys, so ``.get()`` reads them.
 
     Returns:
         Up to two lines, each starting with a blank line so Markdown keeps
@@ -251,17 +263,35 @@ def book_answer_markdown(book_answer: dict) -> str:
     return "\n".join(lines)
 
 
+def start_screen(db_path: Path, status: str = "") -> Screen:
+    """Make the start screen, with fresh numbers on New passage and Review.
+
+    The page shows it when it opens, after Stop, and when a session can't go
+    on (the free limit, or a server restart).
+
+    Args:
+        db_path: The tutor's database file.
+        status: The line at the top, e.g. "Session ended.", or "" for none.
+
+    Returns:
+        A screen with no session, only the choice of what to study.
+    """
+    counts = read_counts(db_path)
+    return Screen(None, status=status, new_left=counts["new"], waiting=counts["reviews"])
+
+
 def screen_after(session_id: str, note: dict, question: str = "", answer: str = "") -> Screen:
     """Turn a pause note into the screen: the question to answer, or what the turn shows.
 
     Args:
         session_id: The session the note belongs to.
         note: What the pausing node handed to ``interrupt()``: ``{"pause":
-            "answer", "question": ...}`` (plus ``"options"`` for multiple
-            choice) or ``{"pause": "next", "shown": ...}``.
+            "answer", "label": ..., "question": ...}`` (plus ``"options"``
+            for multiple choice) or ``{"pause": "next", "label": ...,
+            "shown": ..., "counts": ...}``.
         question: After Submit, the question you answered, so it stays on
-            screen above its grade. "" when the turn had no question (a topic
-            the material doesn't cover).
+            screen above its grade. "" when the turn had no question (there
+            was nothing to ask).
         answer: After Submit, your answer, shown locked under the question.
 
     Returns:
@@ -272,6 +302,7 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         options = note.get("options")
         return Screen(
             session_id,
+            label=note["label"],
             question=note["question"],
             answering=True,
             choosing=False,
@@ -279,11 +310,11 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         )
     # Pause 2: the grade (or the message), the passage if there is one, the
     # last Ask the book answer if there is one, and the choice of what's next.
-    # "not_covered" has no passage.
+    # "nothing_to_ask" has no passage.
     shown = note["shown"]
     passage = shown.get("passage")
     book_answer = note.get("book_answer")
-    # Feedback only after a grade: not_covered has no attempt or question.
+    # Feedback only after a grade: nothing_to_ask has no attempt or question.
     has_grade = shown["kind"] in ("graded", "no_support")
     # The sample's ask (M3 concept "Measuring the grader"): only ever on a
     # "graded" turn, so shown["verdict"] is there to label the choices.
@@ -294,6 +325,7 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
     picked = next((i for i, o in enumerate(options) if o["picked"]), None) if options else None
     return Screen(
         session_id,
+        label=note["label"],
         question=question or None,
         answer=answer,
         result=result_markdown(shown),
@@ -311,6 +343,8 @@ def screen_after(session_id: str, note: dict, question: str = "", answer: str = 
         sample_choices=tuple(sample_choices(shown["verdict"])) if asking else None,
         # While the sample's ask is pending, nothing else is offered.
         choosing=not asking,
+        new_left=note["counts"]["new"],
+        waiting=note["counts"]["reviews"],
         options=tuple(option["text"] for option in options) if options else None,
         picked=picked,
     )
@@ -369,35 +403,39 @@ def on_study(
     db_path: Path,
     session_id: str | None,
     topic: str | None,
+    button: str | None,
     answer_type: str = "typed",
 ) -> Screen:
-    """Study this topic / You choose: start a session, or go on to the next turn of this one.
+    """Study this topic, New passage or Review: start a session, or go on to its next turn.
 
     Args:
         graph: The compiled study graph.
         db_path: The tutor's database file.
         session_id: The tab's session, or ``None`` on the start screen.
-        topic: The typed topic, or ``None`` for "You choose".
+        topic: The typed topic, or ``None`` when a button was pressed.
+        button: ``"new"`` (New passage) or ``"review"`` (Review), or ``None``
+            for a typed topic.
         answer_type: "typed", "mc" or "mixed". Only a new session reads it:
             it's chosen once per session.
 
     Returns:
-        The question to answer, or the "doesn't cover this" message with the
-        choice again. The start screen with a message if the free limit is
+        The question to answer, or a message saying why there's nothing to
+        ask, with the choice again. The start screen with a message if the free limit is
         reached or the session was lost.
     """
     try:
         if session_id is None:
-            session_id, note = start_session(graph, db_path, topic, answer_type)
+            session_id, note = start_session(graph, db_path, topic, button, answer_type)
         else:
             # The reply wait_for_next expects at the "next" pause.
-            note = resume_session(graph, db_path, session_id, {"stop": False, "topic": topic})
+            reply = {"stop": False, "topic": topic, "button": button}
+            note = resume_session(graph, db_path, session_id, reply)
     except FreeLimitReached:
         # The turn stopped halfway, so the session ends here, as in the
         # terminal. A question that wasn't graded stays unused and comes back.
-        return Screen(None, status=FREE_LIMIT)
+        return start_screen(db_path, FREE_LIMIT)
     except SessionLost:
-        return Screen(None, status=SESSION_LOST)
+        return start_screen(db_path, SESSION_LOST)
     return screen_after(session_id, note)
 
 
@@ -423,9 +461,9 @@ def on_submit(
     try:
         note = resume_session(graph, db_path, session_id, answer)
     except FreeLimitReached:
-        return Screen(None, status=FREE_LIMIT)
+        return start_screen(db_path, FREE_LIMIT)
     except SessionLost:
-        return Screen(None, status=SESSION_LOST)
+        return start_screen(db_path, SESSION_LOST)
     # A pick isn't text for the answer box: screen_after() reads it from the note.
     return screen_after(session_id, note, question, answer if isinstance(answer, str) else "")
 
@@ -461,9 +499,9 @@ def on_ask(
         reply = {"stop": False, "topic": None, "ask": book_question}
         note = resume_session(graph, db_path, session_id, reply)
     except FreeLimitReached:
-        return Screen(None, status=FREE_LIMIT)
+        return start_screen(db_path, FREE_LIMIT)
     except SessionLost:
-        return Screen(None, status=SESSION_LOST)
+        return start_screen(db_path, SESSION_LOST)
     return screen_after(session_id, note, question, answer)
 
 
@@ -497,7 +535,7 @@ def on_feedback(
             graph, db_path, session_id, {"stop": False, "topic": None, **feedback}
         )
     except SessionLost:
-        return Screen(None, status=SESSION_LOST)
+        return start_screen(db_path, SESSION_LOST)
     return screen_after(session_id, note, question, answer)
 
 
@@ -518,7 +556,7 @@ def on_stop(graph: CompiledStateGraph, db_path: Path, session_id: str) -> Screen
         # The session is already gone (a restart): stopping it changes
         # nothing, and the start screen is right either way.
         pass
-    return Screen(None, status=SESSION_ENDED)
+    return start_screen(db_path, SESSION_ENDED)
 
 
 def on_report(db_path: Path) -> str:
@@ -576,6 +614,8 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             # until render() shows it.
             with gr.Column(visible=False) as question_area:
                 gr.Markdown("### Question")
+                # "New passage" or "Review" (M4 concept "New and Review").
+                label_text = gr.Markdown()
                 question_text = gr.Markdown()
                 answer_box = gr.Textbox(label="Your answer", lines=4)
                 # Multiple choice: the 4 options, filled in by render().
@@ -639,7 +679,9 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 topic_box = gr.Textbox(label="Topic", placeholder="e.g. gradient descent")
                 with gr.Row():
                     study_button = gr.Button("Study this topic", variant="primary")
-                    you_choose_button = gr.Button("You choose")
+                    # render() adds the number behind each: "Review (10 waiting)".
+                    new_button = gr.Button("New passage")
+                    review_button = gr.Button("Review")
                     stop_button = gr.Button("Stop", visible=False)
 
         # The grading report: one Markdown box, filled each time the tab is
@@ -654,6 +696,7 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             is_mc_state,
             status_text,
             question_area,
+            label_text,
             question_text,
             answer_box,
             option_radio,
@@ -676,6 +719,8 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
             choice_prompt,
             answer_type_radio,
             topic_box,
+            new_button,
+            review_button,
             stop_button,
         ]
 
@@ -693,6 +738,8 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 is_mc_state: is_mc,
                 status_text: gr.update(value=screen.status, visible=bool(screen.status)),
                 question_area: gr.update(visible=screen.question is not None),
+                # In Markdown, *...* is italics.
+                label_text: f"*{screen.label}*" if screen.label else "",
                 question_text: screen.question or "",
                 answer_box: gr.update(
                     value=screen.answer, interactive=screen.answering, visible=not is_mc
@@ -741,6 +788,10 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 choice_prompt: NEXT_PROMPT if in_session else START_PROMPT,
                 answer_type_radio: gr.update(visible=not in_session),
                 topic_box: "",
+                # A button's value is the text on it. Both stay clickable at
+                # 0: Review then says when the next one is due.
+                new_button: gr.update(value=f"New passage ({screen.new_left} left)"),
+                review_button: gr.update(value=f"Review ({screen.waiting} waiting)"),
                 stop_button: gr.update(visible=in_session),
             }
 
@@ -750,13 +801,21 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
                 # gr.Warning shows a small notice on the page. A gr.update()
                 # with nothing in it changes nothing. (Gradio refuses an empty
                 # dict: it needs at least one box to "update".)
-                gr.Warning("Type a topic first, or press You choose.")
+                gr.Warning("Type a topic first, or press New passage or Review.")
                 return {topic_box: gr.update()}
-            return render(on_study(graph, db_path, session_id, topic.strip(), answer_type))
+            return render(on_study(graph, db_path, session_id, topic.strip(), None, answer_type))
 
-        def you_choose(session_id: str | None, answer_type: str) -> dict:
-            """You choose: the tutor picks the next new passage."""
-            return render(on_study(graph, db_path, session_id, None, answer_type))
+        def study_new(session_id: str | None, answer_type: str) -> dict:
+            """New passage: the next one in book order that you haven't studied."""
+            return render(on_study(graph, db_path, session_id, None, "new", answer_type))
+
+        def study_review(session_id: str | None, answer_type: str) -> dict:
+            """Review: the passage that has been due the longest."""
+            return render(on_study(graph, db_path, session_id, None, "review", answer_type))
+
+        def open_page() -> dict:
+            """Opening or refreshing the page: the start screen, with the buttons' numbers."""
+            return render(start_screen(db_path))
 
         def lock_submit() -> dict:
             """Grey out the answer and Submit the moment Submit is clicked."""
@@ -851,12 +910,16 @@ def build_page(graph: CompiledStateGraph, db_path: Path) -> gr.Blocks:
         # The wiring: which function each click calls, with which boxes'
         # values (inputs, in the function's argument order), and which boxes
         # its return value may change (outputs).
+        # .load fires each time a browser opens or refreshes the page. The page
+        # itself is built once, when the server starts, so numbers written
+        # into the buttons there would soon be out of date.
+        page.load(open_page, outputs=everything)
         study_inputs = [session_state, topic_box, answer_type_radio]
         study_button.click(study_topic, inputs=study_inputs, outputs=everything)
         topic_box.submit(study_topic, inputs=study_inputs, outputs=everything)
-        you_choose_button.click(
-            you_choose, inputs=[session_state, answer_type_radio], outputs=everything
-        )
+        button_inputs = [session_state, answer_type_radio]
+        new_button.click(study_new, inputs=button_inputs, outputs=everything)
+        review_button.click(study_review, inputs=button_inputs, outputs=everything)
         stop_button.click(stop, inputs=session_state, outputs=everything)
         # Two steps, one after the other: lock_submit runs at once
         # (queue=False skips Gradio's queue of waiting clicks), so the button is

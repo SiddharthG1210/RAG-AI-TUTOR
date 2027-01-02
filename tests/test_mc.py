@@ -210,6 +210,18 @@ def test_the_call_sends_the_prompt_the_passage_and_every_earlier_question(
     assert (call["model"], call["purpose"]) == ("fake/model", "mc_questions")
 
 
+def test_a_question_the_passage_already_has_is_dropped(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same words as an earlier typed question: you'd be asked it a second time."""
+    use(monkeypatch, [an_mc_question("Why use probabilities?")] * 3)
+    passage = list_passages(conn)[0]
+    typed = Question(question="Why use probabilities?", key_points=["a point"], quote=REAL_QUOTE)
+    save_questions(conn, passage["id"], [typed], "v")
+
+    assert write_mc_questions(conn, passage) == []
+
+
 def test_each_type_has_its_own_pool(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

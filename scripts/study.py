@@ -2,7 +2,7 @@
 
 Run from the repo root, after ingesting chapter 1 (it needs the Groq key in ``.env``):
 
-    uv run python scripts/study.py                      # "You choose": the next new passage
+    uv run python scripts/study.py                      # asks: New passage, Review or a topic
     uv run python scripts/study.py --topic "gradient descent"
     uv run python scripts/study.py --answers mixed     # every 3rd question multiple choice
 
@@ -14,9 +14,16 @@ shows it, reads what you type, and resumes the graph with it:
     pause "answer": it prints the question and reads your answer (or, for
                     multiple choice, the number of the option you pick)
     pause "next":   it prints what the turn shows (the grade and the passage,
-                    or a message), then reads the next topic, Enter for
-                    "You choose", "? your question" to ask the book, w for
-                    "Grade is wrong", f to flag the question, or s to stop
+                    or a message), then reads the next topic, n for New
+                    passage, r for Review, "? your question" to ask the book,
+                    w for "Grade is wrong", f to flag the question, or s to
+                    stop
+
+Before the first question it asks the same thing: a topic, n, r or s (M4
+concept "New and Review"). ``--topic`` skips that. Both times it first prints
+how many new passages are left and how many reviews are waiting. Enter on its
+own only asks again: as the easiest key to press, it would soon be pressed
+out of habit, and the other button forgotten.
 
 A question for the book (M2 concept "Answers grounded in several passages")
 runs Ask the book's agent, then the same pause comes round again with the
@@ -61,9 +68,10 @@ from langgraph.types import Command
 from tutor.db import connect
 from tutor.feedback import FLAG_REASONS, SAMPLE_EVERY, sample_choices
 from tutor.graph.build import build_graph
-from tutor.graph.state import Context
+from tutor.graph.state import Context, utc_now
 from tutor.llm import FreeLimitReached
 from tutor.mc import ANSWER_TYPES
+from tutor.picking import counts_at_start
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,7 +83,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Study in the terminal, one turn after another.")
     parser.add_argument(
         "--topic",
-        help='what to study first, e.g. "gradient descent"; the next new passage if not given',
+        help='what to study first, e.g. "gradient descent"; it asks you if not given',
     )
     parser.add_argument(
         "--answers",
@@ -87,43 +95,45 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def read_answer(question: str) -> str:
+def read_answer(label: str, question: str) -> str:
     """Show the question at pause 1 and read your answer, asking again until it isn't empty.
 
     ``grade_answer()`` refuses an empty answer, so asking again here means an
     empty answer never costs an LLM call.
 
     Args:
-        question: The question's text, from what the pause handed out.
+        label: "New passage" or "Review", from what the pause handed out.
+        question: The question's text, from the same note.
 
     Returns:
         Your answer, as typed.
     """
-    print(f"\nQuestion: {question}")
+    print(f"\n{label}\nQuestion: {question}")
     answer = input("Your answer: ")
     while not answer.strip():
         answer = input("Please type an answer: ")
     return answer
 
 
-def read_pick(question: str, options: list[str]) -> int:
+def read_pick(label: str, question: str, options: list[str]) -> int:
     """Show a multiple-choice question at pause 1 and read which option you pick.
 
     Args:
+        label: "New passage" or "Review".
         question: The question's text.
         options: The 4 options, in order.
 
     Returns:
         The position of your pick, from 0.
     """
-    print(f"\nQuestion: {question}")
+    print(f"\n{label}\nQuestion: {question}")
     return pick_one(options, "Your answer")
 
 
 def print_shown(shown: dict) -> None:
     """At pause 2, print what the turn shows: the grade and the passage, or a message.
 
-    ``shown`` is what the ``show`` or ``not_covered`` node packed (see their
+    ``shown`` is what the ``show`` or ``nothing_to_ask`` node packed (see their
     docstrings in ``tutor/graph/nodes.py`` for its keys). The page shows the
     same dict as boxes; this prints it as plain lines.
 
@@ -131,7 +141,7 @@ def print_shown(shown: dict) -> None:
         shown: ``note["shown"]``, from what the pause handed out.
     """
     print()
-    # "no_support" and "not_covered" carry a message instead of a grade.
+    # "no_support" and "nothing_to_ask" carry a message instead of a grade.
     if "message" in shown:
         print(shown["message"])
     if shown["kind"] == "graded":
@@ -139,7 +149,7 @@ def print_shown(shown: dict) -> None:
             f"Verdict: {shown['verdict']}"
             + ("  (reused: you gave this answer before)" if shown["reused"] else "")
         )
-    # Your own grade and a flag (M3); not_covered has neither key.
+    # Your own grade and a flag (M3); nothing_to_ask has neither key.
     print_feedback(shown)
     if shown["kind"] == "graded":
         # Multiple choice: every option, with why each wrong one is wrong.
@@ -161,7 +171,7 @@ def print_shown(shown: dict) -> None:
                 print(f"{label}:")
                 for item in shown[key]:
                     print(f"  - {item}")
-    # "not_covered" has no passage: nothing was found to show.
+    # "nothing_to_ask" has no passage: none was picked.
     if "passage" in shown:
         passage = shown["passage"]
         print(f"\nThe passage: {passage['section']}, page {passage['pages']}\n")
@@ -172,7 +182,7 @@ def print_feedback(shown: dict) -> None:
     """Print your grade and the question's flag, if there are any (M3: your feedback).
 
     Args:
-        shown: ``note["shown"]``; a ``not_covered`` one has no feedback keys,
+        shown: ``note["shown"]``; a ``nothing_to_ask`` one has no feedback keys,
             so ``.get()`` reads them.
     """
     if shown.get("your_verdict"):
@@ -219,21 +229,66 @@ def print_book_answer(book_answer: dict) -> None:
         print(f'  - {citation["section"]}, page {citation["pages"]}: "{citation["quote"]}"')
 
 
-def read_next(shown: dict) -> dict:
-    """At pause 2, read a topic, "You choose" (Enter), a book question (?), feedback, or stop.
+def print_counts(counts: dict[str, int]) -> None:
+    """Print how many new passages are left and how many reviews are waiting.
+
+    Args:
+        counts: ``{"new": ..., "reviews": ...}``, from ``counts_at_start()``
+            or a "next" pause's note.
+    """
+    new, reviews = counts["new"], counts["reviews"]
+    passages = "passage" if new == 1 else "passages"
+    waiting = "review" if reviews == 1 else "reviews"
+    print(f"\n{new} new {passages} left, {reviews} {waiting} waiting.")
+
+
+def read_line(prompt: str) -> str:
+    """Read one line, asking again until it isn't empty, so Enter on its own does nothing.
+
+    Args:
+        prompt: What to ask.
+
+    Returns:
+        The line, without spaces at its ends.
+    """
+    line = input(prompt).strip()
+    while not line:
+        line = input(prompt).strip()
+    return line
+
+
+def read_choice(line: str) -> dict[str, str | None]:
+    """Turn a typed line into what to study: New passage (n), Review (r), or a topic.
+
+    Args:
+        line: What you typed; not empty.
+
+    Returns:
+        ``{"topic": ..., "button": ...}``, with one of the two set: the keys
+        that start a session, and that a "next" pause's reply carries.
+    """
+    # .get() gives None for any other line, which is then a topic.
+    button = {"n": "new", "r": "review"}.get(line.lower())
+    return {"topic": None if button else line, "button": button}
+
+
+def read_next(shown: dict, counts: dict[str, int]) -> dict:
+    """At pause 2, read a topic, New passage (n), Review (r), a book question, feedback, or stop.
 
     Feedback (w for your grade, f for a flag) is offered only after a grade:
-    a topic the material doesn't cover has no attempt or question to judge.
+    with nothing to ask, there's no attempt or question to judge.
 
     Args:
         shown: ``note["shown"]``; its ``grade_choices`` say which grades w offers.
+        counts: ``note["counts"]``, what's behind n and r.
 
     Returns:
-        The reply ``wait_for_next`` expects: ``{"stop": ..., "topic": ...}``,
-        where ``"topic"`` is ``None`` for "You choose", plus ``"ask"`` with
-        the question when the line starts with "?", or ``"grade"`` /
-        ``"flag"`` with your feedback.
+        The reply ``wait_for_next`` expects: ``{"stop": ..., "topic": ...,
+        "button": ...}`` with a topic or a button, ``"ask"`` with the
+        question when the line starts with "?", or ``"grade"`` / ``"flag"``
+        with your feedback.
     """
+    print_counts(counts)
     can_give_feedback = shown["kind"] in ("graded", "no_support")
     # After "I couldn't find support for this grade" there's no tutor grade
     # to call wrong, so w gives your grade instead.
@@ -242,10 +297,10 @@ def read_next(shown: dict) -> dict:
     can_regrade = can_give_feedback and bool(shown["grade_choices"])
     feedback_options = f'w for "{w_label}", ' if can_regrade else ""
     feedback_options += "f to flag the question, " if can_give_feedback else ""
-    line = input(
-        '\nNext: type a topic, press Enter for "You choose", "? your question" to ask the book, '
+    line = read_line(
+        'Next: type a topic, n for New passage, r for Review, "? your question" to ask the book, '
         f"{feedback_options}or s to stop: "
-    ).strip()
+    )
     if line.lower() == "s":
         return {"stop": True, "topic": None}
     if can_regrade and line.lower() == "w":
@@ -260,8 +315,8 @@ def read_next(shown: dict) -> dict:
     # "?" first: a question for Ask the book. The rest of the line is the question.
     if line.startswith("?") and line[1:].strip():
         return {"stop": False, "topic": None, "ask": line[1:].strip()}
-    # An empty line means "You choose"; anything else is a topic to search for.
-    return {"stop": False, "topic": line or None}
+    # "**" copies the choice's two keys into the reply.
+    return {"stop": False, **read_choice(line)}
 
 
 def read_sample(shown: dict) -> dict:
@@ -288,12 +343,28 @@ def read_sample(shown: dict) -> dict:
     return {"stop": False, "topic": None, "grade": choices[pick][1]}
 
 
-def run_session(conn: sqlite3.Connection, topic: str | None, answer_type: str = "typed") -> None:
+def read_start(conn: sqlite3.Connection) -> dict[str, str | None] | None:
+    """Before the first question, print what's behind each button and read what to study.
+
+    Args:
+        conn: The open connection to the tutor's database.
+
+    Returns:
+        ``{"topic": ..., "button": ...}``, or ``None`` if you stopped.
+    """
+    print_counts(counts_at_start(conn, utc_now()))
+    line = read_line("Type a topic, n for New passage, r for Review, or s to stop: ")
+    return None if line.lower() == "s" else read_choice(line)
+
+
+def run_session(
+    conn: sqlite3.Connection, choice: dict[str, str | None], answer_type: str = "typed"
+) -> None:
     """Run one study session: start the graph, then resume it at every pause until it ends.
 
     Args:
         conn: The open connection to the tutor's database.
-        topic: The first turn's topic, or ``None`` for "You choose".
+        choice: What the first turn studies: ``{"topic": ..., "button": ...}``.
         answer_type: What the session asks: "typed", "mc" or "mixed".
     """
     graph = build_graph()
@@ -307,7 +378,7 @@ def run_session(conn: sqlite3.Connection, topic: str | None, answer_type: str = 
     context = Context(conn=conn, session_id=session_id)
 
     # Start: the graph runs until its first pause (or its end), then returns.
-    start = {"topic": topic, "answer_type": answer_type}
+    start = {**choice, "answer_type": answer_type}
     result = graph.invoke(start, config, context=context)
 
     # The last reply, so that after feedback only a short line is printed.
@@ -317,9 +388,9 @@ def run_session(conn: sqlite3.Connection, topic: str | None, answer_type: str = 
         if note["pause"] == "answer":
             # Only a multiple-choice question's note has options.
             if "options" in note:
-                reply = read_pick(note["question"], note["options"])
+                reply = read_pick(note["label"], note["question"], note["options"])
             else:
-                reply = read_answer(note["question"])
+                reply = read_answer(note["label"], note["question"])
         else:
             # After a question for the book or your feedback, the same turn
             # comes round again: print only what's new, not the grade a
@@ -335,7 +406,7 @@ def run_session(conn: sqlite3.Connection, topic: str | None, answer_type: str = 
             if note["shown"].get("ask_agreement"):
                 reply = read_sample(note["shown"])
             else:
-                reply = read_next(note["shown"])
+                reply = read_next(note["shown"], note["counts"])
         result = graph.invoke(Command(resume=reply), config, context=context)
 
 
@@ -351,7 +422,9 @@ def main() -> None:
 
     conn = connect(args.db)
     try:
-        run_session(conn, args.topic, args.answers)
+        choice = {"topic": args.topic, "button": None} if args.topic else read_start(conn)
+        if choice is not None:
+            run_session(conn, choice, args.answers)
     except FreeLimitReached:
         print("\nFree limit reached: Groq's free tier is used up for now. Try again later.")
     finally:

@@ -420,33 +420,30 @@ def list_passages(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def next_new_passage(conn: sqlite3.Connection) -> sqlite3.Row:
-    """Return the first passage in book order that you haven't been asked about or skipped.
+def list_new_passages(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Return every passage you've never been asked about, in book order.
 
-    "You choose" uses this when no topic was typed (PLAN.md › What "You
-    choose" picks: the next new passage, in book order). A passage is new
-    while none of its questions has ``used = 1``. A question is marked used
-    only after its answer is graded, so a question you stopped before
-    answering leaves its passage new, and it comes back next session.
-    A passage whose questions were written but never asked is still new.
-    A skipped passage (``save_skip()``) is never new again.
+    The New passage button uses this one list twice: its length is the
+    number on the button, and its first row is the passage you get
+    (``tutor.picking``). A passage is new while none of its questions has
+    ``used = 1``. A question is marked used only after its answer is graded,
+    so a question you stopped before answering leaves its passage new, and it
+    comes back next session. A passage whose questions were written but never
+    asked is still new. A skipped passage (``save_skip()``) is never new again.
 
     Args:
         conn: An open connection.
 
     Returns:
-        The passage's row: the same columns as ``list_passages()`` gives.
-
-    Raises:
-        ValueError: If every passage has been asked about or skipped.
+        The passages' rows, with the same columns as ``list_passages()``
+        gives; an empty list once every passage has been studied or skipped.
     """
     # The same SELECT, JOIN and ORDER BY as list_passages(), plus two filters.
     # "NOT EXISTS (subquery)" keeps a passage only if the subquery finds no
     # row. The first: no question of this passage with used = 1. The second:
     # the passage isn't in skipped_passages. Each subquery runs once per
     # passage, reading that passage's id as passages.id.
-    # LIMIT 1 keeps only the first passage left, so SQLite can stop there.
-    row = conn.execute(
+    return conn.execute(
         "SELECT passages.*, topics.number, topics.title "
         "FROM passages JOIN topics ON topics.id = passages.topic_id "
         "WHERE NOT EXISTS ("
@@ -456,19 +453,12 @@ def next_new_passage(conn: sqlite3.Connection) -> sqlite3.Row:
         "AND NOT EXISTS ("
         "    SELECT 1 FROM skipped_passages WHERE skipped_passages.passage_id = passages.id"
         ") "
-        "ORDER BY topics.id, passages.position "
-        "LIMIT 1"
-    ).fetchone()
-    # fetchone() gives None when no passage is left.
-    if row is None:
-        raise ValueError(
-            "Every passage has been asked about or skipped: there's no new passage left."
-        )
-    return row
+        "ORDER BY topics.id, passages.position"
+    ).fetchall()
 
 
 def save_skip(conn: sqlite3.Connection, passage_id: int, reason: str) -> None:
-    """Skip a passage for good: neither "You choose" nor a typed topic picks it again.
+    """Skip a passage for good: neither a button nor a typed topic picks it again.
 
     The study loop's ``skip_passage`` step calls this when no question about
     the passage passed its quote check in 2 tries (PLAN.md › Quotes checked in
@@ -491,30 +481,31 @@ def save_skip(conn: sqlite3.Connection, passage_id: int, reason: str) -> None:
         )
 
 
-def passages_asked_in_session(conn: sqlite3.Connection, session_id: str) -> set[int]:
-    """Return the ids of the passages you've answered a question about in one study session.
+def list_answer_times(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Return when each passage you've answered a question about was first and last answered.
 
-    ``pick_passage`` leaves these out for a typed topic, so typing the same
-    topic again in the same session moves on to the next-best passage
-    instead of asking about the one you just read (PLAN.md › Decisions ›
-    Reviews: one question per passage per session).
+    ``tutor.picking`` turns the two times into study days. The last one says
+    whether the passage was already asked today, so it isn't picked again.
+    The first one says whether today was its first study or a review. The
+    sessions don't matter, only the days (PLAN.md › What the two buttons pick).
 
     Args:
         conn: An open connection.
-        session_id: The session's id (LangGraph's thread id), saved with each attempt.
 
     Returns:
-        The passages' ids; an empty set at the start of a session.
+        One row per answered passage: ``passage_id``, ``first_at`` and
+        ``last_at``, both as SQLite's CURRENT_TIMESTAMP writes them (UTC).
     """
     # An attempt points at its question, and the question at its passage, so
-    # the JOIN reads each attempt's passage. DISTINCT lists each passage once.
-    rows = conn.execute(
-        "SELECT DISTINCT questions.passage_id FROM attempts "
-        "JOIN questions ON questions.id = attempts.question_id "
-        "WHERE attempts.session_id = ?",
-        (session_id,),
-    )
-    return {row["passage_id"] for row in rows}
+    # the JOIN reads each attempt's passage. GROUP BY puts each passage's
+    # attempts together, and MIN() and MAX() pick the earliest and the latest.
+    # The times are text like '2026-12-30 14:43:57', which sorts by date.
+    return conn.execute(
+        "SELECT questions.passage_id, "
+        "MIN(attempts.created_at) AS first_at, MAX(attempts.created_at) AS last_at "
+        "FROM attempts JOIN questions ON questions.id = attempts.question_id "
+        "GROUP BY questions.passage_id"
+    ).fetchall()
 
 
 def count_session_attempts(conn: sqlite3.Connection, session_id: str) -> int:
@@ -721,7 +712,7 @@ def next_unused_question(
     """
     # Lowest id first: the order the questions were written in. LIMIT 1
     # keeps only that one. "NOT EXISTS (subquery)" drops a question that has
-    # a row in flags, the same way next_new_passage() drops skipped passages.
+    # a row in flags, the same way list_new_passages() drops skipped passages.
     return conn.execute(
         "SELECT * FROM questions WHERE passage_id = ? AND type = ? AND used = 0 "
         "AND NOT EXISTS (SELECT 1 FROM flags WHERE flags.question_id = questions.id) "
@@ -1186,6 +1177,33 @@ def save_review(
         "INSERT INTO review_log (passage_id, rating, reviewed_at, attempt_id) VALUES (?, ?, ?, ?)",
         (passage_id, rating.name, utc_text(reviewed_at), attempt_id),
     )
+
+
+def list_due_dates(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Return every studied passage's due date, the oldest first, leaving out skipped passages.
+
+    ``tutor.picking`` splits this list at today: the passages due by now are
+    waiting for review, and the first one after them is the next review.
+
+    Args:
+        conn: An open connection.
+
+    Returns:
+        One row per card: ``passage_id`` and ``due`` (the text ``utc_text()``
+        writes). Passages due on the same day come in book order.
+    """
+    # Every due date is written the same way, so sorting the texts sorts the
+    # dates. A studied passage can still be skipped later, when its pool runs
+    # out and no new question passes its checks, so skips are left out here too.
+    return conn.execute(
+        "SELECT cards.passage_id, cards.due FROM cards "
+        "JOIN passages ON passages.id = cards.passage_id "
+        "WHERE NOT EXISTS ("
+        "    SELECT 1 FROM skipped_passages "
+        "    WHERE skipped_passages.passage_id = cards.passage_id"
+        ") "
+        "ORDER BY cards.due, passages.topic_id, passages.position"
+    ).fetchall()
 
 
 def list_unlogged_attempts(conn: sqlite3.Connection) -> list[sqlite3.Row]:

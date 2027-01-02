@@ -28,6 +28,7 @@ from tutor.api.ui import (
     report_markdown,
     result_markdown,
     screen_after,
+    start_screen,
 )
 from tutor.db import (
     connect,
@@ -74,6 +75,19 @@ BOOK_ANSWER = {
     ],
 }
 """A ``book_answer`` dict as ``shown_answer()`` packs it."""
+
+
+def next_note(shown: dict, label: str = "Review") -> dict:
+    """Make the note the "next" pause hands out, with 38 new passages left and 9 reviews waiting.
+
+    Args:
+        shown: What the turn shows.
+        label: The line above its question.
+
+    Returns:
+        The note.
+    """
+    return {"pause": "next", "label": label, "shown": shown, "counts": {"new": 38, "reviews": 9}}
 
 
 def make_db(tmp_path: Path) -> Path:
@@ -133,7 +147,7 @@ def test_result_markdown_says_when_a_grade_was_reused() -> None:
     )
 
 
-@pytest.mark.parametrize("kind", ["no_support", "not_covered"])
+@pytest.mark.parametrize("kind", ["no_support", "nothing_to_ask"])
 def test_result_markdown_shows_the_message_instead_of_a_grade(kind: str) -> None:
     """No grade to show: the message the node packed, as it is."""
     assert result_markdown({"kind": kind, "message": "A message."}) == "A message."
@@ -141,14 +155,16 @@ def test_result_markdown_shows_the_message_instead_of_a_grade(kind: str) -> None
 
 def test_screen_after_the_answer_pause_shows_only_the_question() -> None:
     """Pause 1: the question with an open answer box; no grade, no passage, no choice."""
-    screen = screen_after("s1", {"pause": "answer", "question": "Why?"})
-    assert screen == Screen("s1", question="Why?", answering=True, choosing=False)
+    screen = screen_after("s1", {"pause": "answer", "label": "Review", "question": "Why?"})
+    assert screen == Screen("s1", label="Review", question="Why?", answering=True, choosing=False)
 
 
 def test_screen_after_a_grade_keeps_the_question_and_adds_the_grade_and_passage() -> None:
     """Pause 2 after Submit: question and locked answer, the grade, the passage, the choice."""
-    screen = screen_after("s1", {"pause": "next", "shown": GRADED}, "Why?", "my answer")
-    assert screen.question == "Why?"
+    screen = screen_after("s1", next_note(GRADED), "Why?", "my answer")
+    assert (screen.label, screen.question) == ("Review", "Why?")
+    # The numbers for the two buttons, fresh from the note.
+    assert (screen.new_left, screen.waiting) == (38, 9)
     assert screen.answer == "my answer"
     assert screen.answering is False
     assert screen.result == result_markdown(GRADED)
@@ -160,19 +176,21 @@ def test_screen_after_a_grade_keeps_the_question_and_adds_the_grade_and_passage(
     assert screen.grade_label == "Grade is wrong? Your grade"
 
 
-def test_screen_after_a_topic_not_covered_shows_only_the_message_and_the_choice() -> None:
-    """No passage was found: no question, no passage; the message and the choice again."""
-    shown = {"kind": "not_covered", "message": "The material doesn't cover this: 'pizza'."}
-    screen = screen_after("s1", {"pause": "next", "shown": shown})
-    assert screen == Screen("s1", result="The material doesn't cover this: 'pizza'.")
+def test_screen_after_nothing_to_ask_shows_only_the_message_and_the_choice() -> None:
+    """No passage was picked: no question, no passage; the message and the choice again."""
+    shown = {"kind": "nothing_to_ask", "message": "The material doesn't cover this: 'pizza'."}
+    screen = screen_after("s1", next_note(shown, label=""))
+    assert screen == Screen(
+        "s1", result="The material doesn't cover this: 'pizza'.", new_left=38, waiting=9
+    )
 
 
 @pytest.mark.usefixtures("fake_grading")
 def test_a_whole_session_click_by_click(tmp_path: Path) -> None:
-    """You choose → the question → Submit → the grade → Stop → the start screen."""
+    """New passage → the question → Submit → the grade → Stop → the start screen."""
     graph, path = build_graph(), make_db(tmp_path)
 
-    asking = on_study(graph, path, None, None)
+    asking = on_study(graph, path, None, None, "new")
     assert asking.session_id is not None
     assert asking.question == "Why?"
     assert asking.answering is True
@@ -185,6 +203,19 @@ def test_a_whole_session_click_by_click(tmp_path: Path) -> None:
     assert on_stop(graph, path, graded.session_id) == Screen(None, status=SESSION_ENDED)
 
 
+def test_the_start_screen_has_both_numbers_and_no_session(tmp_path: Path) -> None:
+    """Opening the page: 1 passage to study, nothing to review, and only the choice shown."""
+    assert start_screen(make_db(tmp_path)) == Screen(None, new_left=1, waiting=0)
+
+
+def test_review_with_nothing_waiting_keeps_the_session_open(tmp_path: Path) -> None:
+    """The button is clickable at 0: it answers with a message, and offers the choice again."""
+    screen = on_study(build_graph(), make_db(tmp_path), None, None, "review")
+    assert screen.session_id is not None
+    assert screen.result.startswith("No reviews are waiting.")
+    assert (screen.question, screen.choosing, screen.new_left) == (None, True, 1)
+
+
 def test_the_free_limit_ends_the_session_with_a_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -195,16 +226,17 @@ def test_the_free_limit_ends_the_session_with_a_message(
         raise FreeLimitReached("free limit")
 
     monkeypatch.setattr(nodes, "grade_answer", limited_grade)
-    asking = on_study(graph, path, None, None)
+    asking = on_study(graph, path, None, None, "new")
+    # The passage wasn't graded, so it's still new.
     assert on_submit(graph, path, asking.session_id, "Why?", "an answer") == Screen(
-        None, status=FREE_LIMIT
+        None, status=FREE_LIMIT, new_left=1
     )
 
 
 def test_a_lost_session_goes_back_to_the_start_with_a_message(tmp_path: Path) -> None:
     """A click in a tab whose session the server forgot (a restart) starts over, saying why."""
-    screen = on_study(build_graph(), make_db(tmp_path), "forgotten-id", None)
-    assert screen == Screen(None, status=SESSION_LOST)
+    screen = on_study(build_graph(), make_db(tmp_path), "forgotten-id", None, "new")
+    assert screen == Screen(None, status=SESSION_LOST, new_left=1)
 
 
 # --- Ask the book (M2) ----------------------------------------------------------------
@@ -230,7 +262,7 @@ def test_book_answer_markdown_shows_the_message_instead_of_an_answer(kind: str) 
 
 def test_screen_after_a_question_for_the_book_keeps_the_turn_and_adds_the_answer() -> None:
     """The grade and the passage stay; the book's answer is added under them."""
-    note = {"pause": "next", "shown": GRADED, "book_answer": BOOK_ANSWER}
+    note = {**next_note(GRADED), "book_answer": BOOK_ANSWER}
     screen = screen_after("s1", note, "Why?", "my answer")
     assert screen.result == result_markdown(GRADED)
     assert screen.passage == "It is much …"
@@ -242,12 +274,12 @@ def test_screen_after_a_question_for_the_book_keeps_the_turn_and_adds_the_answer
 def test_ask_resumes_the_session_and_shows_the_books_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """You choose → Submit → Ask: the same turn's screen, with the book's answer added."""
+    """New passage → Submit → Ask: the same turn's screen, with the book's answer added."""
     monkeypatch.setattr(nodes, "build_agent_graph", lambda: None)
     monkeypatch.setattr(nodes, "ask_the_book", lambda graph, context, question: {})
     monkeypatch.setattr(nodes, "shown_answer", lambda conn, final: BOOK_ANSWER)
     graph, path = build_graph(), make_db(tmp_path)
-    asking = on_study(graph, path, None, None)
+    asking = on_study(graph, path, None, None, "new")
     graded = on_submit(graph, path, asking.session_id, "Why?", "it is easier")
 
     answered = on_ask(graph, path, graded.session_id, "Why?", "it is easier", "What is tagging?")
@@ -287,7 +319,7 @@ def test_no_support_shows_your_grade_after_the_message_and_offers_all_three() ->
         "ask_agreement": False,
         "passage": GRADED["passage"],
     }
-    screen = screen_after("s1", {"pause": "next", "shown": shown}, "Why?", "my answer")
+    screen = screen_after("s1", next_note(shown), "Why?", "my answer")
     assert screen.result == (
         "I couldn't find support for this grade.\n"
         "\n**Your grade: incorrect** (it counts instead of the tutor's)"
@@ -297,9 +329,9 @@ def test_no_support_shows_your_grade_after_the_message_and_offers_all_three() ->
 
 @pytest.mark.usefixtures("fake_grading")
 def test_save_my_grade_then_flag_click_by_click(tmp_path: Path) -> None:
-    """You choose → Submit → Save my grade → Flag: the same turn's screen each time, updated."""
+    """New passage → Submit → Save my grade → Flag: the same turn's screen each time, updated."""
     graph, path = build_graph(), make_db(tmp_path)
-    asking = on_study(graph, path, None, None)
+    asking = on_study(graph, path, None, None, "new")
     graded = on_submit(graph, path, asking.session_id, "Why?", "it is easier")
     # The fake grader said "correct", so the picker offers the other two.
     assert graded.grade_choices == ("partly correct", "incorrect")
@@ -323,7 +355,7 @@ def test_save_my_grade_then_flag_click_by_click(tmp_path: Path) -> None:
 def test_a_sampled_grade_asks_first_and_offers_nothing_else() -> None:
     """ask_agreement → the three answers, the tutor's labelled yes; the rest waits."""
     shown = {**GRADED, "ask_agreement": True}
-    screen = screen_after("s1", {"pause": "next", "shown": shown}, "Why?", "my answer")
+    screen = screen_after("s1", next_note(shown), "Why?", "my answer")
     assert screen.sample_choices == (
         ("No: it's correct", "correct"),
         ("Yes: partly correct is right", "partly correct"),
@@ -338,7 +370,7 @@ def test_a_sampled_grade_asks_first_and_offers_nothing_else() -> None:
 
 def test_an_ordinary_grade_has_no_samples_ask() -> None:
     """ask_agreement False → no ask, and the usual choice of what's next."""
-    screen = screen_after("s1", {"pause": "next", "shown": GRADED}, "Why?", "my answer")
+    screen = screen_after("s1", next_note(GRADED), "Why?", "my answer")
     assert screen.sample_choices is None
     assert screen.choosing is True
 
@@ -403,7 +435,7 @@ def test_a_multiple_choice_session_click_by_click(tmp_path: Path) -> None:
     conn.close()
     texts = tuple(option.text for option in options)
 
-    asking = on_study(graph, path, None, None, "mc")
+    asking = on_study(graph, path, None, None, "new", "mc")
     assert (asking.question, asking.options) == ("Why probabilities?", texts)
     assert (asking.answering, asking.picked) == (True, None)
 
@@ -431,5 +463,5 @@ def test_a_multiple_choice_session_click_by_click(tmp_path: Path) -> None:
 
 def test_the_answer_type_is_only_read_when_a_session_starts(tmp_path: Path) -> None:
     """Without one, a session is typed, as before multiple choice."""
-    asking = on_study(build_graph(), make_db(tmp_path), None, None)
+    asking = on_study(build_graph(), make_db(tmp_path), None, None, "new")
     assert (asking.question, asking.options) == ("Why?", None)

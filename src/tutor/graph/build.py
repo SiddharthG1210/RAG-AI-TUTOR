@@ -3,7 +3,7 @@
 M1 concepts "The study loop: state, nodes, edges", "Conditional edges" and
 "Pausing for your answer"; M2 "Answers grounded in several passages"; M3
 "Capturing your feedback" and "Multiple-choice questions"; M4 "Scheduling with
-FSRS".
+FSRS" and "New and Review".
 ``StateGraph`` is LangGraph's builder. You tell it the state's shape
 (``State``) and the context's shape (``Context``), add each node under a
 name, and draw edges between the names. ``START`` and ``END`` are LangGraph's
@@ -19,7 +19,7 @@ rules: code is in charge).
     START → catch_up → pick_passage (M4)
 
             pick_passage ─┬─ found one ──────────► pick_question
-                          └─ nothing ────────────► topic_not_covered → wait_for_next
+                          └─ nothing ────────────► nothing_to_ask → wait_for_next
 
             pick_question ─┬─ got one ──► ask_question → grades → show_results → wait_for_next
                            ├─ none, 1st try ─────► pick_question (write once more)
@@ -50,7 +50,7 @@ from tutor.graph.nodes import (
     catch_up,
     fall_back_to_typed,
     grade,
-    not_covered,
+    nothing_to_ask,
     pick_passage,
     pick_question,
     save_feedback,
@@ -86,18 +86,19 @@ def make_checkpointer() -> InMemorySaver:
 
 
 def route_after_pick_passage(state: State) -> str:
-    """Choose what follows ``pick_passage``: pick a question, or say the topic isn't covered.
+    """Choose what follows ``pick_passage``: pick a question, or say why there's nothing to ask.
 
     Args:
         state: The state just after ``pick_passage``; reads ``passage_id``.
 
     Returns:
-        The next node's name: ``"pick_question"``, or ``"topic_not_covered"``.
+        The next node's name: ``"pick_question"``, or ``"nothing_to_ask"``.
     """
     # 1. pick_passage found no passage (passage_id is None) → the node that
-    #    says the material doesn't cover this.
+    #    says why: the material doesn't cover the topic, or the button you
+    #    pressed has nothing behind it.
     if state["passage_id"] is None:
-        choice = "topic_not_covered"
+        choice = "nothing_to_ask"
     # 2. Otherwise → the node that picks a question.
     else:
         choice = "pick_question"
@@ -186,8 +187,9 @@ def build_graph() -> CompiledStateGraph:
 
     Returns:
         The compiled graph, with a checkpointer. Start a session with
-        ``graph.invoke({"topic": ..., "answer_type": ...}, config,
-        context=...)`` (typed if ``answer_type`` is left out), where ``config``
+        ``graph.invoke({"topic": ..., "button": ..., "answer_type": ...},
+        config, context=...)``: a topic, or the button "new" or "review" with
+        ``"topic": None`` (typed if ``answer_type`` is left out). ``config``
         names its thread id, then resume each pause with
         ``graph.invoke(Command(resume=...), config, context=...)``.
     """
@@ -198,7 +200,7 @@ def build_graph() -> CompiledStateGraph:
     builder.add_node("ask_question", ask)
     builder.add_node("grades", grade)
     builder.add_node("show_results", show)
-    builder.add_node("topic_not_covered", not_covered)
+    builder.add_node("nothing_to_ask", nothing_to_ask)
     builder.add_node("skip_the_passage", skip_passage)
     builder.add_node("fall_back_to_typed", fall_back_to_typed)
     builder.add_node("wait_for_next", wait_for_next)
@@ -209,7 +211,7 @@ def build_graph() -> CompiledStateGraph:
     builder.add_edge("catch_up", "pick_passage")
     builder.add_conditional_edges("pick_passage", route_after_pick_passage)
     builder.add_conditional_edges("pick_question", route_after_pick_question)
-    builder.add_edge("topic_not_covered", "wait_for_next")
+    builder.add_edge("nothing_to_ask", "wait_for_next")
     builder.add_edge("skip_the_passage", "pick_passage")
     builder.add_edge("fall_back_to_typed", "pick_question")
     builder.add_edge("ask_question", "grades")
